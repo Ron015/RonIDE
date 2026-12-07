@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">RonIDE</string>
+    <string name="terminal_notification_channel_name">Terminal Sessions</string>
+    <string name="terminal_notification_channel_desc">Keeps active RonIDE terminal sessions alive in the background with quick Exit and Wakelock controls.</string>
+    <string name="terminal_notification_sessions_zero">0 sessions</string>
+    <string name="terminal_notification_session_one">1 session</string>
+    <string name="terminal_notification_sessions_many">%1$d sessions</string>
+    <string name="terminal_notification_wakelock_held">wake lock held</string>
+    <string name="terminal_notification_action_exit">Exit</string>
+    <string name="terminal_notification_action_wake_lock">Acquire wakelock</string>
+    <string name="terminal_notification_action_wake_unlock">Release wakelock</string>
+</resources>
