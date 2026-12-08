@@ -153,8 +153,10 @@ fun TermuxX11DisplayScreen(
         lorieViewRef?.scheduleRender()
     }
 
+    val preferredDisplayValue = activeSnapshot?.envValue ?: ":$effectiveDisplayNum"
+
     fun copyDisplayEnv() {
-        val envVal = "export DISPLAY=127.0.0.1:$effectiveDisplayNum"
+        val envVal = "export DISPLAY=$preferredDisplayValue"
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("DISPLAY", envVal))
         Toast.makeText(context, "Copied: $envVal", Toast.LENGTH_SHORT).show()
@@ -385,7 +387,7 @@ fun TermuxX11DisplayScreen(
                 ) {
                     DropdownMenuItem(
                         leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
-                        text = { Text("Copy DISPLAY=127.0.0.1:$effectiveDisplayNum") },
+                        text = { Text("Copy DISPLAY=$preferredDisplayValue") },
                         onClick = { showOverflowMenu = false; copyDisplayEnv() }
                     )
                     DropdownMenuItem(
@@ -506,7 +508,7 @@ fun TermuxX11DisplayScreen(
                 ) {
                     Text(
                         text = buildString {
-                            append("DISPLAY=127.0.0.1:${activeSnapshot.displayNumber}")
+                            append("DISPLAY=${activeSnapshot.envValue}")
                             append(" • ${activeSnapshot.width}×${activeSnapshot.height}")
                             if (activeSnapshot.activeWindowTitle.isNotBlank()) {
                                 append(" • ${activeSnapshot.activeWindowTitle}")
@@ -575,8 +577,8 @@ fun TermuxX11DisplayScreen(
                         }
 
                         Text(
-                            text = "Pre-configured X11 server listening on 127.0.0.1:${6000 + effectiveDisplayNum}. " +
-                                "Run any GUI app in the Terminal (x11-repo / tur-repo) and its windows render here automatically.",
+                            text = "Pre-configured X11 server listening (${activeSnapshot?.transportSummary ?: "Unix :$effectiveDisplayNum + TCP :${6000 + effectiveDisplayNum}"}). " +
+                                "Run any GUI app in Python, C/C++, Java, Go, Rust, Ruby, or Linux tools and its window opens here automatically.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFCBD5E1)
                         )
@@ -589,7 +591,7 @@ fun TermuxX11DisplayScreen(
                                 .clickable { copyDisplayEnv() }
                         ) {
                             Text(
-                                text = "DISPLAY=127.0.0.1:$effectiveDisplayNum xclock &\n" +
+                                text = "DISPLAY=$preferredDisplayValue python3 main.py\n" +
                                     "termux-x11 :1   # create extra display",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,

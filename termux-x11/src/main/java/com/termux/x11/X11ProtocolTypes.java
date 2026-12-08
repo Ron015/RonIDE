@@ -33,6 +33,8 @@ public final class X11ProtocolTypes {
         public final int connectedClients;
         public final int mappedWindows;
         public final String activeWindowTitle;
+        public final boolean unixSocketActive;
+        public final boolean tcpSocketActive;
 
         public DisplaySnapshot(
                 int displayNumber,
@@ -44,6 +46,21 @@ public final class X11ProtocolTypes {
                 int mappedWindows,
                 String activeWindowTitle
         ) {
+            this(displayNumber, port, width, height, running, connectedClients, mappedWindows, activeWindowTitle, false, running);
+        }
+
+        public DisplaySnapshot(
+                int displayNumber,
+                int port,
+                int width,
+                int height,
+                boolean running,
+                int connectedClients,
+                int mappedWindows,
+                String activeWindowTitle,
+                boolean unixSocketActive,
+                boolean tcpSocketActive
+        ) {
             this.displayNumber = displayNumber;
             this.port = port;
             this.width = width;
@@ -52,6 +69,8 @@ public final class X11ProtocolTypes {
             this.connectedClients = connectedClients;
             this.mappedWindows = mappedWindows;
             this.activeWindowTitle = activeWindowTitle;
+            this.unixSocketActive = unixSocketActive;
+            this.tcpSocketActive = tcpSocketActive;
         }
 
         public String getDisplayName() {
@@ -59,11 +78,49 @@ public final class X11ProtocolTypes {
         }
 
         public String getEnvValue() {
-            return "127.0.0.1:" + displayNumber;
+            return unixSocketActive ? (":" + displayNumber) : ("127.0.0.1:" + displayNumber);
+        }
+
+        public String getTransportSummary() {
+            if (unixSocketActive && tcpSocketActive) {
+                return "Unix :" + displayNumber + " + TCP :" + port;
+            }
+            if (unixSocketActive) {
+                return "Unix :" + displayNumber;
+            }
+            if (tcpSocketActive) {
+                return "TCP 127.0.0.1:" + port;
+            }
+            return "Stopped";
         }
 
         public boolean hasGuiContent() {
             return mappedWindows > 0;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof DisplaySnapshot)) return false;
+            DisplaySnapshot that = (DisplaySnapshot) o;
+            return displayNumber == that.displayNumber
+                    && port == that.port
+                    && width == that.width
+                    && height == that.height
+                    && running == that.running
+                    && connectedClients == that.connectedClients
+                    && mappedWindows == that.mappedWindows
+                    && unixSocketActive == that.unixSocketActive
+                    && tcpSocketActive == that.tcpSocketActive
+                    && java.util.Objects.equals(activeWindowTitle, that.activeWindowTitle);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(
+                    displayNumber, port, width, height, running, connectedClients,
+                    mappedWindows, activeWindowTitle, unixSocketActive, tcpSocketActive
+            );
         }
     }
 

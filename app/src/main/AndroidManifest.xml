@@ -37,6 +37,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.TermuxX11DisplayActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
+            android:exported="false"
+            android:label="@string/x11_window_activity_label"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.MyApplication"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".data.terminal.RonTerminalForegroundService"
             android:exported="false"

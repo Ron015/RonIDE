@@ -9,6 +9,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.util.Log;
 
 import com.termux.x11.X11ProtocolTypes.DisplaySnapshot;
@@ -24,6 +25,8 @@ import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -53,6 +56,7 @@ public final class X11ServerEngine {
     private static final String TAG = "TermuxX11Server";
     private static final int BASE_X11_PORT = 6000;
     private static final int TITLE_BAR_HEIGHT = 28;
+    public static final String DEFAULT_TERMUX_TMP_DIR = "/data/data/com.termux/files/usr/tmp";
 
     public interface Listener {
         void onFrameDirty(int displayNumber);
@@ -61,6 +65,7 @@ public final class X11ServerEngine {
 
     public final int displayNumber;
     public final int port;
+    private volatile String termuxTmpDirPath = DEFAULT_TERMUX_TMP_DIR;
     private volatile int screenWidth;
     private volatile int screenHeight;
 
@@ -69,9 +74,14 @@ public final class X11ServerEngine {
     private final AtomicInteger atomIdGen = new AtomicInteger(69);
 
     private ServerSocket serverSocket;
-    private Thread acceptThread;
-    private LocalServerSocket unixServerSocket;
-    private Thread unixAcceptThread;
+    private ServerSocket serverSocketV6;
+    private LocalSocket fsUnixBinderSocket;
+    private LocalServerSocket fsUnixServerSocket;
+    private File fsUnixSocketFile;
+    private LocalServerSocket termuxAbstractUnixSocket;
+    private LocalServerSocket stdAbstractUnixSocket;
+    private volatile boolean unixSocketActive = false;
+    private volatile boolean tcpSocketActive = false;
 
     private final Map<Integer, ClientConnection> clients = new ConcurrentHashMap<>();
     private final Map<Integer, X11Window> windows = new ConcurrentHashMap<>();
@@ -183,8 +193,33 @@ public final class X11ServerEngine {
         listeners.remove(listener);
     }
 
+    public void setTermuxTmpDirPath(String tmpDirPath) {
+        if (tmpDirPath != null && !tmpDirPath.trim().isEmpty()) {
+            this.termuxTmpDirPath = tmpDirPath.trim();
+        }
+    }
+
     public boolean isRunning() {
         return running.get();
+    }
+
+    public boolean hasUnixSocket() {
+        return running.get() && unixSocketActive;
+    }
+
+    public boolean hasTcpSocket() {
+        return running.get() && tcpSocketActive;
+    }
+
+    /**
+     * Returns the optimal DISPLAY environment variable for Termux clients:
+     * - `:<N>` when a Termux Unix domain socket (filesystem or abstract) is listening (completely
+     *   bypasses Android Bionic's `getaddrinfo(..., AI_ADDRCONFIG)` IPv4 loopback bug on IPv6-only
+     *   mobile networks and offline devices).
+     * - `127.0.0.1:<N>` when only TCP loopback is available (e.g. desktop JVM tests).
+     */
+    public String getPreferredDisplayEnv() {
+        return unixSocketActive ? (":" + displayNumber) : ("127.0.0.1:" + displayNumber);
     }
 
     public int getScreenWidth() {
@@ -205,6 +240,42 @@ public final class X11ServerEngine {
 
     public synchronized boolean start() {
         if (running.get()) return true;
+        running.set(true);
+        unixSocketActive = false;
+        tcpSocketActive = false;
+
+        // 1. Primary Termux Unix domain sockets (filesystem + abstract under $TMPDIR/.X11-unix/X<N>)
+        boolean fsBound = startTermuxFilesystemUnixListener();
+        boolean termuxAbsBound = startAbstractUnixListener(
+                termuxTmpDirPath + "/.X11-unix/X" + displayNumber,
+                true
+        );
+        // 2. Standard Linux abstract Unix socket (@/tmp/.X11-unix/X<N>) for proot / glibc clients
+        startAbstractUnixListener("/tmp/.X11-unix/X" + displayNumber, false);
+        unixSocketActive = fsBound || termuxAbsBound;
+
+        // 3. TCP loopback listeners (IPv4 127.0.0.1:6000+N and IPv6 [::1]:6000+N)
+        boolean tcpV4Bound = startTcpIpv4Listener();
+        boolean tcpV6Bound = startTcpIpv6Listener();
+        tcpSocketActive = tcpV4Bound || tcpV6Bound;
+
+        if (!unixSocketActive && !tcpSocketActive) {
+            running.set(false);
+            Log.e(TAG, "Failed to bind any X11 transport for display :" + displayNumber);
+            return false;
+        }
+
+        notifyStateChanged(false);
+        Log.i(TAG, "Started Termux:X11 display :" + displayNumber
+                + " (fsUnix=" + fsBound
+                + ", termuxAbsUnix=" + termuxAbsBound
+                + ", tcpV4=" + tcpV4Bound
+                + ", tcpV6=" + tcpV6Bound
+                + ", preferred DISPLAY=" + getPreferredDisplayEnv() + ")");
+        return true;
+    }
+
+    private boolean startTcpIpv4Listener() {
         IOException lastError = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             ServerSocket sock = null;
@@ -214,13 +285,13 @@ public final class X11ServerEngine {
                 sock.setReuseAddress(true);
                 sock.bind(new InetSocketAddress(loopback, port), 32);
                 serverSocket = sock;
-                running.set(true);
-                acceptThread = new Thread(this::acceptLoop, "TermuxX11-Accept-:" + displayNumber);
-                acceptThread.setDaemon(true);
-                acceptThread.start();
-                startUnixAbstractListener();
-                notifyStateChanged(false);
-                Log.i(TAG, "Started Termux:X11 display :" + displayNumber + " on 127.0.0.1:" + port);
+                final ServerSocket bound = sock;
+                Thread t = new Thread(
+                        () -> acceptTcpLoop(bound, "127.0.0.1:" + port),
+                        "TermuxX11-TcpV4-:" + displayNumber
+                );
+                t.setDaemon(true);
+                t.start();
                 return true;
             } catch (IOException e) {
                 lastError = e;
@@ -228,42 +299,141 @@ public final class X11ServerEngine {
                     try { sock.close(); } catch (IOException ignored) {}
                 }
                 if (attempt < 2) {
-                    try { Thread.sleep(50L); } catch (InterruptedException ie) {
+                    try { Thread.sleep(40L); } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
                     }
                 }
             }
         }
-        Log.e(TAG, "Failed to bind X11 display :" + displayNumber + " on 127.0.0.1:" + port, lastError);
+        Log.w(TAG, "TCP IPv4 listener unavailable on 127.0.0.1:" + port + ": "
+                + (lastError != null ? lastError.getMessage() : "unknown"));
         return false;
     }
 
-    private void startUnixAbstractListener() {
+    private boolean startTcpIpv6Listener() {
+        ServerSocket sock = null;
         try {
-            String abstractName = "/tmp/.X11-unix/X" + displayNumber;
-            unixServerSocket = new LocalServerSocket(abstractName);
-            unixAcceptThread = new Thread(this::acceptUnixLoop, "TermuxX11-UnixAccept-:" + displayNumber);
-            unixAcceptThread.setDaemon(true);
-            unixAcceptThread.start();
-            Log.i(TAG, "Listening on abstract Unix socket @" + abstractName);
+            byte[] v6LoopbackBytes = new byte[]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+            InetAddress loopbackV6 = InetAddress.getByAddress("::1", v6LoopbackBytes);
+            sock = new ServerSocket();
+            sock.setReuseAddress(true);
+            sock.bind(new InetSocketAddress(loopbackV6, port), 32);
+            serverSocketV6 = sock;
+            final ServerSocket bound = sock;
+            Thread t = new Thread(
+                    () -> acceptTcpLoop(bound, "[::1]:" + port),
+                    "TermuxX11-TcpV6-:" + displayNumber
+            );
+            t.setDaemon(true);
+            t.start();
+            return true;
         } catch (Throwable t) {
-            // Optional secondary transport (TCP 127.0.0.1:6000+N is always primary)
-            unixServerSocket = null;
-            Log.d(TAG, "Abstract Unix socket unavailable for :" + displayNumber + ": " + t.getMessage());
+            if (sock != null) {
+                try { sock.close(); } catch (IOException ignored) {}
+            }
+            Log.d(TAG, "TCP IPv6 listener unavailable on [::1]:" + port + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    private boolean startTermuxFilesystemUnixListener() {
+        LocalSocket binder = null;
+        try {
+            File tmpDir = new File(termuxTmpDirPath);
+            File x11Dir = new File(tmpDir, ".X11-unix");
+            if (!x11Dir.exists() && !x11Dir.mkdirs()) {
+                Log.d(TAG, "Cannot create X11 socket directory: " + x11Dir.getAbsolutePath());
+                return false;
+            }
+            x11Dir.setReadable(true, false);
+            x11Dir.setWritable(true, false);
+            x11Dir.setExecutable(true, false);
+
+            File sockFile = new File(x11Dir, "X" + displayNumber);
+            if (sockFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                sockFile.delete();
+            }
+
+            binder = new LocalSocket(LocalSocket.SOCKET_STREAM);
+            binder.bind(new LocalSocketAddress(sockFile.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            FileDescriptor fd = binder.getFileDescriptor();
+            if (fd == null || !fd.valid()) {
+                binder.close();
+                return false;
+            }
+            LocalServerSocket server = new LocalServerSocket(fd);
+            sockFile.setReadable(true, false);
+            sockFile.setWritable(true, false);
+
+            fsUnixBinderSocket = binder;
+            fsUnixServerSocket = server;
+            fsUnixSocketFile = sockFile;
+            Thread t = new Thread(
+                    () -> acceptUnixLoop(server, sockFile.getAbsolutePath()),
+                    "TermuxX11-FsUnix-:" + displayNumber
+            );
+            t.setDaemon(true);
+            t.start();
+            Log.i(TAG, "Listening on filesystem Unix socket " + sockFile.getAbsolutePath());
+            return true;
+        } catch (Throwable t) {
+            if (binder != null) {
+                try { binder.close(); } catch (Throwable ignored) {}
+            }
+            fsUnixBinderSocket = null;
+            fsUnixServerSocket = null;
+            Log.d(TAG, "Filesystem Unix socket unavailable for :" + displayNumber + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    private boolean startAbstractUnixListener(String abstractName, boolean isTermuxNamespace) {
+        try {
+            LocalServerSocket server = new LocalServerSocket(abstractName);
+            if (isTermuxNamespace) {
+                termuxAbstractUnixSocket = server;
+            } else {
+                stdAbstractUnixSocket = server;
+            }
+            Thread t = new Thread(
+                    () -> acceptUnixLoop(server, "@" + abstractName),
+                    (isTermuxNamespace ? "TermuxX11-AbsTermux-:" : "TermuxX11-AbsStd-:") + displayNumber
+            );
+            t.setDaemon(true);
+            t.start();
+            Log.i(TAG, "Listening on abstract Unix socket @" + abstractName);
+            return true;
+        } catch (Throwable t) {
+            Log.d(TAG, "Abstract Unix socket unavailable (@" + abstractName + "): " + t.getMessage());
+            return false;
         }
     }
 
     public synchronized void stop() {
         if (!running.getAndSet(false)) return;
-        try {
-            if (serverSocket != null) serverSocket.close();
-        } catch (IOException ignored) {}
+        unixSocketActive = false;
+        tcpSocketActive = false;
+        closeQuietly(serverSocket);
         serverSocket = null;
-        try {
-            if (unixServerSocket != null) unixServerSocket.close();
-        } catch (Throwable ignored) {}
-        unixServerSocket = null;
+        closeQuietly(serverSocketV6);
+        serverSocketV6 = null;
+        closeLocalServerQuietly(fsUnixServerSocket);
+        fsUnixServerSocket = null;
+        closeQuietly(fsUnixBinderSocket);
+        fsUnixBinderSocket = null;
+        if (fsUnixSocketFile != null) {
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                fsUnixSocketFile.delete();
+            } catch (Throwable ignored) {}
+            fsUnixSocketFile = null;
+        }
+        closeLocalServerQuietly(termuxAbstractUnixSocket);
+        termuxAbstractUnixSocket = null;
+        closeLocalServerQuietly(stdAbstractUnixSocket);
+        stdAbstractUnixSocket = null;
         for (ClientConnection c : clients.values()) {
             c.closeQuietly();
         }
@@ -280,6 +450,16 @@ public final class X11ServerEngine {
         pixmaps.clear();
         gcs.clear();
         notifyStateChanged(false);
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c == null) return;
+        try { c.close(); } catch (Throwable ignored) {}
+    }
+
+    private static void closeLocalServerQuietly(LocalServerSocket s) {
+        if (s == null) return;
+        try { s.close(); } catch (Throwable ignored) {}
     }
 
     public void setScreenSize(int width, int height) {
@@ -320,13 +500,14 @@ public final class X11ServerEngine {
                 running.get(),
                 clients.size(),
                 mappedCount,
-                activeTitle
+                activeTitle,
+                unixSocketActive,
+                tcpSocketActive
         );
     }
 
-    private void acceptLoop() {
+    private void acceptTcpLoop(ServerSocket sock, String label) {
         while (running.get()) {
-            ServerSocket sock = serverSocket;
             if (sock == null || sock.isClosed()) break;
             try {
                 Socket socket = sock.accept();
@@ -334,22 +515,22 @@ public final class X11ServerEngine {
                 acceptClientStream(socket.getInputStream(), socket.getOutputStream(), socket);
             } catch (IOException e) {
                 if (running.get()) {
-                    Log.w(TAG, "Accept error on :" + displayNumber + ": " + e.getMessage());
+                    Log.w(TAG, "TCP accept error on " + label + ": " + e.getMessage());
                 }
+                if (sock.isClosed()) break;
             }
         }
     }
 
-    private void acceptUnixLoop() {
+    private void acceptUnixLoop(LocalServerSocket sock, String label) {
         while (running.get()) {
-            LocalServerSocket sock = unixServerSocket;
             if (sock == null) break;
             try {
                 LocalSocket local = sock.accept();
                 acceptClientStream(local.getInputStream(), local.getOutputStream(), local);
             } catch (Throwable e) {
                 if (running.get()) {
-                    Log.w(TAG, "Unix accept stopped on :" + displayNumber + ": " + e.getMessage());
+                    Log.w(TAG, "Unix accept stopped on " + label + ": " + e.getMessage());
                 }
                 break;
             }

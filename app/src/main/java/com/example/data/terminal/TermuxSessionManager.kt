@@ -215,7 +215,9 @@ class TermuxSessionManager(
 
         ensureX11CliHelper(prefixDir)
         TermuxAptSpeedOptimizer.ensureOptimizedAptConfig(appContext)
-        com.termux.x11.TermuxX11Manager.getInstance().ensurePreSetupReadyAsync()
+        val x11Mgr = com.termux.x11.TermuxX11Manager.getInstance()
+        x11Mgr.configureTmpDir(File(prefixDir, "tmp").absolutePath)
+        x11Mgr.ensurePreSetupReadyAsync()
 
         val envMap = buildEnvMap(safeDir, prefixBin)
         val launch = resolveOfficialShellLaunch(prefixBin)
@@ -265,15 +267,19 @@ class TermuxSessionManager(
         }
         envMap["PS1"] = "RonIDE$ "
 
-        // Environment variables required by the embedded Termux:X11 display server
-        val activeDisplayNum = com.termux.x11.TermuxX11Manager.getInstance().activeDisplayNumber
+        // Environment variables required by the embedded Termux:X11 display server across all languages/toolkits
+        val x11Mgr = com.termux.x11.TermuxX11Manager.getInstance()
+        x11Mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
         envMap.remove("WAYLAND_DISPLAY")
-        envMap["DISPLAY"] = "127.0.0.1:$activeDisplayNum"
+        envMap["DISPLAY"] = x11Mgr.preferredDisplayEnv
         envMap["XDG_SESSION_TYPE"] = "x11"
         envMap["GDK_BACKEND"] = "x11"
         envMap["QT_QPA_PLATFORM"] = "xcb"
         envMap["SDL_VIDEODRIVER"] = "x11"
+        envMap["WINIT_UNIX_BACKEND"] = "x11"
+        envMap["AWT_TOOLKIT"] = "XToolkit"
         envMap["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        envMap["NO_AT_BRIDGE"] = "1"
         return envMap
     }
 
@@ -508,9 +514,9 @@ class TermuxSessionManager(
                 |  exec 3>&- 3<&-
                 |  echo "${'$'}RESP"
                 |else
-                |  echo "termux-x11: DISPLAY=127.0.0.1:${'$'}DISP"
+                |  echo "termux-x11: DISPLAY=:${'$'}DISP"
                 |fi
-                |export DISPLAY="127.0.0.1:${'$'}DISP"
+                |export DISPLAY=":${'$'}DISP"
                 |if [ -n "${'$'}XSTARTUP" ]; then
                 |  eval "${'$'}XSTARTUP"
                 |fi

@@ -122,7 +122,11 @@ private class IdeChromeOverlayState {
 }
 
 @Composable
-fun SpckIdeApp(viewModel: IdeViewModel = viewModel()) {
+fun SpckIdeApp(
+    viewModel: IdeViewModel = viewModel(),
+    pendingNavTarget: String? = null,
+    onConsumeNavTarget: () -> Unit = {}
+) {
     val context = LocalContext.current
     var needsFirstTimeSetup by remember {
         mutableStateOf(IdeFirstTimeSetupRunner.needsInitialSetup(context))
@@ -136,6 +140,22 @@ fun SpckIdeApp(viewModel: IdeViewModel = viewModel()) {
     var showQuickNewFileDialog by remember { mutableStateOf(false) }
     var showOpenFolderDialog by remember { mutableStateOf(false) }
     var showDefaultProjectsDirDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingNavTarget, needsFirstTimeSetup) {
+        if (needsFirstTimeSetup || pendingNavTarget.isNullOrBlank()) return@LaunchedEffect
+        when (pendingNavTarget) {
+            com.example.MainActivity.EXTRA_NAV_TERMINAL -> {
+                chromeState.isDrawerOpen = false
+                viewModel.openTerminal(initialTab = 0)
+            }
+            com.example.MainActivity.EXTRA_NAV_EXTENSIONS -> {
+                viewModel.closeOverlay()
+                viewModel.selectDrawerTab(DrawerTab.EXTENSIONS)
+                chromeState.isDrawerOpen = true
+            }
+        }
+        onConsumeNavTarget()
+    }
 
     DisposableEffect(keepScreenOn.settings.keepScreenOn) {
         val window = (context as? Activity)?.window

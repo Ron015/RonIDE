@@ -24,8 +24,8 @@ android {
         // which blocks executing Linux binaries (bash, apt, dpkg, etc.) from app data ($PREFIX/bin).
         targetSdk = 28
 
-        versionCode = 14
-        versionName = "1.0.13"
+        versionCode = 15
+        versionName = "1.0.14"
 
         testInstrumentationRunner =
             "androidx.test.runner.AndroidJUnitRunner"

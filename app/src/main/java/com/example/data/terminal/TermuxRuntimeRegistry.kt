@@ -91,7 +91,15 @@ object TermuxRuntimeRegistry {
             binaries = listOf("clang", "gcc"),
             installCommand = "pkg install -y clang || apt install -y clang",
             uninstallCommand = "pkg uninstall -y clang || apt remove -y clang",
-            runCommandBuilder = { file, _, _ -> "CC=\$(command -v clang || command -v gcc); \$CC $file -o \"\$TMPDIR/ron_c_bin\" && \"\$TMPDIR/ron_c_bin\"" }
+            runCommandBuilder = { file, _, _ ->
+                "CC=\$(command -v clang || command -v gcc); FLAGS=''; " +
+                    "grep -qE '#\\s*include\\s*<gtk/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs gtk+-3.0 2>/dev/null || pkg-config --cflags --libs gtk4 2>/dev/null)\"; " +
+                    "grep -qE '#\\s*include\\s*<SDL2?/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs sdl2 2>/dev/null || echo -lSDL2)\"; " +
+                    "grep -qE '#\\s*include\\s*<X11/' $file && FLAGS=\"\$FLAGS -lX11\"; " +
+                    "grep -qE '#\\s*include\\s*<xcb/' $file && FLAGS=\"\$FLAGS -lxcb\"; " +
+                    "grep -qE '#\\s*include\\s*<math\\.h>' $file && FLAGS=\"\$FLAGS -lm\"; " +
+                    "\$CC $file \$FLAGS -o \"\$TMPDIR/ron_c_bin\" && \"\$TMPDIR/ron_c_bin\""
+            }
         ),
         TermuxExtensionPkg(
             id = "clang_cpp",
@@ -103,7 +111,15 @@ object TermuxRuntimeRegistry {
             binaries = listOf("clang++", "g++"),
             installCommand = "pkg install -y clang || apt install -y clang",
             uninstallCommand = "pkg uninstall -y clang || apt remove -y clang",
-            runCommandBuilder = { file, _, _ -> "CXX=\$(command -v clang++ || command -v g++); \$CXX -std=c++17 $file -o \"\$TMPDIR/ron_cpp_bin\" && \"\$TMPDIR/ron_cpp_bin\"" }
+            runCommandBuilder = { file, _, _ ->
+                "CXX=\$(command -v clang++ || command -v g++); FLAGS=''; " +
+                    "grep -qE '#\\s*include\\s*<gtk/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs gtk+-3.0 2>/dev/null || pkg-config --cflags --libs gtk4 2>/dev/null)\"; " +
+                    "grep -qE '#\\s*include\\s*<SDL2?/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs sdl2 2>/dev/null || echo -lSDL2)\"; " +
+                    "grep -qE '#\\s*include\\s*<FL/' $file && FLAGS=\"\$FLAGS \$(fltk-config --cxxflags --ldflags 2>/dev/null || echo -lfltk)\"; " +
+                    "grep -qE '#\\s*include\\s*<X11/' $file && FLAGS=\"\$FLAGS -lX11\"; " +
+                    "grep -qE '#\\s*include\\s*<xcb/' $file && FLAGS=\"\$FLAGS -lxcb\"; " +
+                    "\$CXX -std=c++17 $file \$FLAGS -o \"\$TMPDIR/ron_cpp_bin\" && \"\$TMPDIR/ron_cpp_bin\""
+            }
         ),
         TermuxExtensionPkg(
             id = "openjdk",

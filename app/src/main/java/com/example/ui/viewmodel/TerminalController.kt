@@ -6,6 +6,7 @@ import com.example.data.model.WorkspaceOverlay
 import com.example.data.repository.ProjectFileRepository
 import com.example.data.terminal.MultiLanguageRunner
 import com.example.data.terminal.RonTerminalForegroundService
+import com.example.data.terminal.RonX11DisplayCoordinator
 import com.example.data.terminal.RunnerRuntimeSpec
 import com.example.data.terminal.TermuxAptSpeedOptimizer
 import com.example.data.terminal.TermuxExtensionPkg
@@ -13,6 +14,7 @@ import com.example.data.terminal.TermuxRepoCatalogService
 import com.example.data.terminal.TermuxRuntimeRegistry
 import com.example.data.terminal.TermuxSessionManager
 import com.example.util.DevicePerformanceProfile
+import com.termux.shared.termux.TermuxConstants
 import com.termux.x11.TermuxX11Manager
 import com.termux.x11.X11ProtocolTypes
 import kotlinx.coroutines.CoroutineScope
@@ -96,7 +98,6 @@ class TerminalController(
         override fun onGuiDisplayNeeded(displayNumber: Int) {
             uiState.update { s ->
                 s.copy(
-                    overlay = WorkspaceOverlay.X11Display(displayNumber),
                     terminal = s.terminal.copy(
                         activeX11DisplayNumber = displayNumber,
                         hasActiveX11Gui = true
@@ -107,6 +108,11 @@ class TerminalController(
     }
 
     init {
+        RonX11DisplayCoordinator.init(appContext)
+        RonX11DisplayCoordinator.setGuiCommandRunner { displayNumber, command ->
+            val projectId = uiState.value.activeProject?.id ?: return@setGuiCommandRunner
+            runCommandOnX11Display(displayNumber, command, projectId)
+        }
         RonTerminalForegroundService.setOnExitAllSessionsListener {
             scope.launch(Dispatchers.Main.immediate) {
                 sessionManager.destroyAll()
@@ -157,8 +163,9 @@ class TerminalController(
             }
             launch(Dispatchers.IO) {
                 // Always attach X11 host listener and bind Display :0 immediately with zero delay
-                // so GUI apps (Tkinter, GTK, Qt, Pygame, XTerm, etc.) can connect right away.
+                // so GUI apps (Tkinter, GTK, Qt, Pygame, Java Swing, C/C++, Go, Rust, etc.) connect right away.
                 val x11 = TermuxX11Manager.getInstance()
+                x11.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
                 x11.addHostListener(x11HostListener)
                 x11.ensurePreSetupReady()
             }
@@ -415,16 +422,14 @@ class TerminalController(
             setActivePaneTab(0)
         }
         scope.launch {
-            val boundDisplay = withContext(Dispatchers.IO) {
+            val displayEnv = withContext(Dispatchers.IO) {
                 val x11 = TermuxX11Manager.getInstance()
+                x11.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
                 x11.addHostListener(x11HostListener)
-                x11.ensurePreSetupReady()
+                val bound = x11.ensurePreSetupReady()
+                x11.getPreferredDisplayEnv(bound)
             }
-            val effectiveCmd = if (boundDisplay != 0) {
-                "export DISPLAY=127.0.0.1:$boundDisplay && $runCmd"
-            } else {
-                runCmd
-            }
+            val effectiveCmd = "export DISPLAY='$displayEnv' && $runCmd"
             sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
         }
     }
@@ -605,6 +610,7 @@ class TerminalController(
     fun openX11Display(displayNumber: Int? = null) {
         scope.launch(Dispatchers.IO) {
             val mgr = TermuxX11Manager.getInstance()
+            mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
             mgr.ensurePreSetupReady()
             val target = displayNumber ?: mgr.activeDisplayNumber
             mgr.createOrGetDisplay(
@@ -615,9 +621,11 @@ class TerminalController(
             mgr.selectDisplay(target)
             uiState.update { s ->
                 s.copy(
-                    overlay = WorkspaceOverlay.X11Display(target),
                     terminal = s.terminal.copy(activeX11DisplayNumber = target)
                 )
+            }
+            withContext(Dispatchers.Main) {
+                RonX11DisplayCoordinator.openDisplayActivity(appContext, target)
             }
         }
     }
@@ -625,6 +633,7 @@ class TerminalController(
     fun createNewX11Display() {
         scope.launch(Dispatchers.IO) {
             val mgr = TermuxX11Manager.getInstance()
+            mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
             mgr.ensurePreSetupReady()
             val created = mgr.createNextDisplay()
             if (created == null) {
@@ -633,11 +642,13 @@ class TerminalController(
             }
             uiState.update { s ->
                 s.copy(
-                    overlay = WorkspaceOverlay.X11Display(created.displayNumber),
                     terminal = s.terminal.copy(activeX11DisplayNumber = created.displayNumber)
                 )
             }
-            onToast("Started X11 Display :${created.displayNumber} (DISPLAY=127.0.0.1:${created.displayNumber})")
+            withContext(Dispatchers.Main) {
+                RonX11DisplayCoordinator.openDisplayActivity(appContext, created.displayNumber)
+            }
+            onToast("Started X11 Display :${created.displayNumber} (DISPLAY=${created.preferredDisplayEnv})")
         }
     }
 
@@ -671,16 +682,16 @@ class TerminalController(
     fun runCommandOnX11Display(displayNumber: Int, command: String, projectId: String) {
         val projectDir = fileRepo.getProjectDir(projectId)
         ensureDefaultSession(projectId)
-        val wrapped = "export DISPLAY=127.0.0.1:$displayNumber && ($command) &"
+        val displayEnv = TermuxX11Manager.getInstance().getPreferredDisplayEnv(displayNumber)
+        val wrapped = "export DISPLAY='$displayEnv' && ($command) &"
         sessionManager.runCommandInActiveSession(wrapped, projectDir)
-        onToast("Launched on DISPLAY=127.0.0.1:$displayNumber")
+        onToast("Launched on DISPLAY=$displayEnv")
     }
 
     fun onCleared() {
         RonTerminalForegroundService.setOnExitAllSessionsListener(null)
-        val x11 = TermuxX11Manager.getInstance()
-        x11.removeHostListener(x11HostListener)
-        x11.shutdownAll()
+        RonX11DisplayCoordinator.setGuiCommandRunner(null)
+        TermuxX11Manager.getInstance().removeHostListener(x11HostListener)
         sessionManager.destroyAll()
     }
 }

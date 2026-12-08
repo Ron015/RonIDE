@@ -57,8 +57,29 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
     private final AtomicBoolean asyncBootInFlight = new AtomicBoolean(false);
     private ServerSocket controlSocket;
     private volatile int activeDisplayNumber = 0;
+    private volatile String termuxTmpDirPath = X11ServerEngine.DEFAULT_TERMUX_TMP_DIR;
 
     private TermuxX11Manager() {}
+
+    public void configureTmpDir(@Nullable String tmpDirPath) {
+        if (tmpDirPath != null && !tmpDirPath.trim().isEmpty()) {
+            this.termuxTmpDirPath = tmpDirPath.trim();
+        }
+    }
+
+    @NonNull
+    public synchronized String getPreferredDisplayEnv() {
+        return getPreferredDisplayEnv(activeDisplayNumber);
+    }
+
+    @NonNull
+    public synchronized String getPreferredDisplayEnv(int displayNumber) {
+        X11ServerEngine eng = displays.get(displayNumber);
+        if (eng != null && eng.isRunning()) {
+            return eng.getPreferredDisplayEnv();
+        }
+        return ":" + displayNumber;
+    }
 
     /**
      * Non-blocking starter safe to call from the Android main thread (e.g. Activity.onCreate).
@@ -144,6 +165,7 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
             displays.remove(safeNum);
         }
         X11ServerEngine engine = new X11ServerEngine(safeNum, width, height);
+        engine.setTermuxTmpDirPath(termuxTmpDirPath);
         engine.addListener(this);
         if (!engine.start()) {
             engine.removeListener(this);
@@ -295,7 +317,8 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
             for (DisplaySnapshot d : getDisplaySnapshots()) {
                 if (sb.length() > 0) sb.append(" | ");
                 sb.append(d.getDisplayName())
-                        .append(" (127.0.0.1:").append(d.displayNumber)
+                        .append(" (DISPLAY=").append(d.getEnvValue())
+                        .append(", ").append(d.getTransportSummary())
                         .append(", ").append(d.width).append("x").append(d.height)
                         .append(", windows=").append(d.mappedWindows).append(")");
             }
@@ -312,7 +335,7 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
                     eng = getDisplay(fallback);
                 }
                 if (eng == null) return "ERR UNABLE TO BIND X11 DISPLAY :" + disp;
-                return "OK DISPLAY=127.0.0.1:" + eng.displayNumber + " (port " + eng.port + ")";
+                return "OK DISPLAY=" + eng.getPreferredDisplayEnv() + " (" + eng.snapshot().getTransportSummary() + ")";
             }
             case "SHOW": {
                 requestShowDisplay(disp);

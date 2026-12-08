@@ -42,10 +42,32 @@ class RonTerminalForegroundService : Service() {
             ACTION_STOP_SERVICE -> {
                 Log.d(TAG, "Exit requested from terminal notification")
                 releaseLocks()
+                RonX11DisplayCoordinator.cancelGuiNotification(this)
+                Thread {
+                    runCatching { com.termux.x11.TermuxX11Manager.getInstance().shutdownAll() }
+                }.start()
                 // Notify ViewModel / TermuxSessionManager to terminate all running sessions cleanly
                 onExitAllSessionsListener?.invoke()
                 stopForegroundCompat()
                 stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_CLOSE_X11_GUI -> {
+                val disp = intent.getIntExtra(
+                    com.example.ui.TermuxX11DisplayActivity.EXTRA_DISPLAY_NUMBER,
+                    0
+                )
+                RonX11DisplayCoordinator.cancelGuiNotification(this)
+                Thread {
+                    runCatching {
+                        com.termux.x11.TermuxX11Manager.getInstance().stopDisplay(disp)
+                    }
+                }.start()
+                if (sessionCount <= 0 && wakeLock == null) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
 
@@ -293,6 +315,7 @@ class RonTerminalForegroundService : Service() {
         const val ACTION_STOP_SERVICE = "com.example.terminal.ACTION_STOP_SERVICE"
         const val ACTION_WAKE_LOCK = "com.example.terminal.ACTION_WAKE_LOCK"
         const val ACTION_WAKE_UNLOCK = "com.example.terminal.ACTION_WAKE_UNLOCK"
+        const val ACTION_CLOSE_X11_GUI = "com.example.terminal.ACTION_CLOSE_X11_GUI"
         const val EXTRA_SESSION_COUNT = "extra_session_count"
 
         @Volatile

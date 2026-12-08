@@ -220,6 +220,56 @@ class X11ServerProtocolTest {
         }
     }
 
+    @Test
+    fun displaySnapshotPrefersUnixSocketDisplayWhenAvailable() {
+        val withUnix = X11ProtocolTypes.DisplaySnapshot(
+            0, 6000, 1280, 720, true, 1, 1, "Tk", true, true
+        )
+        assertEquals(":0", withUnix.envValue)
+        assertTrue(withUnix.transportSummary.contains("Unix :0"))
+
+        val tcpOnly = X11ProtocolTypes.DisplaySnapshot(
+            2, 6002, 1280, 720, true, 0, 0, "", false, true
+        )
+        assertEquals("127.0.0.1:2", tcpOnly.envValue)
+        assertTrue(tcpOnly.transportSummary.contains("127.0.0.1:6002"))
+    }
+
+    @Test
+    fun coordinatorBuildsDedicatedDisplayActivityIntentAndMultiLangCommands() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val intent = com.example.data.terminal.RonX11DisplayCoordinator.createDisplayActivityIntent(ctx, 3)
+        assertEquals(
+            com.example.ui.TermuxX11DisplayActivity::class.java.name,
+            intent.component?.className
+        )
+        assertEquals(
+            3,
+            intent.getIntExtra(com.example.ui.TermuxX11DisplayActivity.EXTRA_DISPLAY_NUMBER, -1)
+        )
+
+        val cPkg = com.example.data.terminal.TermuxRuntimeRegistry.packageForLanguage(
+            com.example.data.model.CodeLanguage.C
+        )!!
+        val cCmd = com.example.data.terminal.TermuxRuntimeRegistry.buildRunCommand(
+            cPkg,
+            java.io.File("/tmp/gui_app.c")
+        )!!
+        assertTrue("C runner should auto-link X11", cCmd.contains("-lX11"))
+        assertTrue("C runner should auto-link GTK", cCmd.contains("gtk+-3.0"))
+        assertTrue("C runner should auto-link SDL2", cCmd.contains("sdl2"))
+
+        val cppPkg = com.example.data.terminal.TermuxRuntimeRegistry.packageForLanguage(
+            com.example.data.model.CodeLanguage.CPP
+        )!!
+        val cppCmd = com.example.data.terminal.TermuxRuntimeRegistry.buildRunCommand(
+            cppPkg,
+            java.io.File("/tmp/gui_app.cpp")
+        )!!
+        assertTrue("C++ runner should auto-link X11", cppCmd.contains("-lX11"))
+        assertTrue("C++ runner should auto-link FLTK", cppCmd.contains("fltk"))
+    }
+
     private fun sendQueryExtension(out: OutputStream, name: String) {
         val nb = name.toByteArray(StandardCharsets.US_ASCII)
         val pad = (4 - (nb.size and 3)) and 3
