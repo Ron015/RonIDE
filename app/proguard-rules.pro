@@ -55,3 +55,6 @@
 -keep class com.termux.shared.shell.** {
     *;
 }
+-keep class com.termux.x11.** {
+    *;
+}

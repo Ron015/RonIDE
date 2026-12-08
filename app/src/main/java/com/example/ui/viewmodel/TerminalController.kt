@@ -156,11 +156,18 @@ class TerminalController(
                     }
             }
             launch(Dispatchers.IO) {
-                // Defer shell/X11/catalog background startup until first-time setup completes
+                // Always attach X11 host listener and bind Display :0 immediately with zero delay
+                // so GUI apps (Tkinter, GTK, Qt, Pygame, XTerm, etc.) can connect right away.
+                val x11 = TermuxX11Manager.getInstance()
+                x11.addHostListener(x11HostListener)
+                x11.ensurePreSetupReady()
+            }
+            launch(Dispatchers.IO) {
+                // Defer shell/catalog background startup until first-time setup completes
                 if (com.example.data.terminal.IdeFirstTimeSetupRunner.needsInitialSetup(appContext)) {
                     return@launch
                 }
-                // Keep startup frames completely uncontended before background shell/X11/package setup
+                // Keep startup frames completely uncontended before background shell/package setup
                 delay(700)
                 initializePostSetupServices()
             }
@@ -407,7 +414,19 @@ class TerminalController(
         } else {
             setActivePaneTab(0)
         }
-        sessionManager.runCommandInActiveSession(runCmd, projectDir)
+        scope.launch {
+            val boundDisplay = withContext(Dispatchers.IO) {
+                val x11 = TermuxX11Manager.getInstance()
+                x11.addHostListener(x11HostListener)
+                x11.ensurePreSetupReady()
+            }
+            val effectiveCmd = if (boundDisplay != 0) {
+                "export DISPLAY=127.0.0.1:$boundDisplay && $runCmd"
+            } else {
+                runCmd
+            }
+            sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
+        }
     }
 
     /**
@@ -608,6 +627,10 @@ class TerminalController(
             val mgr = TermuxX11Manager.getInstance()
             mgr.ensurePreSetupReady()
             val created = mgr.createNextDisplay()
+            if (created == null) {
+                onToast("Unable to start another X11 display")
+                return@launch
+            }
             uiState.update { s ->
                 s.copy(
                     overlay = WorkspaceOverlay.X11Display(created.displayNumber),

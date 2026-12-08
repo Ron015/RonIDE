@@ -55,7 +55,7 @@ object TermuxRuntimeRegistry {
             binaries = listOf("python3", "python"),
             installCommand = "pkg install -y python || apt install -y python",
             uninstallCommand = "pkg uninstall -y python || apt remove -y python",
-            runCommandBuilder = { file, _, _ -> "(command -v python3 >/dev/null 2>&1 && python3 $file) || python $file" }
+            runCommandBuilder = { file, _, _ -> "if command -v python3 >/dev/null 2>&1; then python3 $file; else python $file; fi" }
         ),
         TermuxExtensionPkg(
             id = "nodejs",
@@ -187,7 +187,7 @@ object TermuxRuntimeRegistry {
             binaries = listOf("lua54", "lua"),
             installCommand = "pkg install -y lua54 || apt install -y lua54",
             uninstallCommand = "pkg uninstall -y lua54 || apt remove -y lua54",
-            runCommandBuilder = { file, _, _ -> "(command -v lua54 >/dev/null 2>&1 && lua54 $file) || lua $file" }
+            runCommandBuilder = { file, _, _ -> "if command -v lua54 >/dev/null 2>&1; then lua54 $file; else lua $file; fi" }
         ),
         TermuxExtensionPkg(
             id = "swift",
@@ -283,7 +283,7 @@ object TermuxRuntimeRegistry {
             binaries = listOf("bash", "sh"),
             installCommand = "pkg install -y bash || apt install -y bash",
             uninstallCommand = "pkg uninstall -y bash || apt remove -y bash",
-            runCommandBuilder = { file, _, _ -> "(command -v bash >/dev/null 2>&1 && bash $file) || sh $file" }
+            runCommandBuilder = { file, _, _ -> "if command -v bash >/dev/null 2>&1; then bash $file; else sh $file; fi" }
         ),
         // Dev Tools & Linux CLI Extensions
         TermuxExtensionPkg(

@@ -10,10 +10,12 @@ import androidx.core.view.WindowCompat
 import com.example.editor.SyntaxHighlighter
 import com.example.ui.SpckIdeApp
 import com.example.util.DevicePerformanceProfile
+import com.termux.x11.TermuxX11Manager
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         DevicePerformanceProfile.init(applicationContext)
+        TermuxX11Manager.getInstance().ensurePreSetupReadyAsync()
         super.onCreate(savedInstanceState)
         // Use standard fitsSystemWindows + manifest adjustResize so the editor sits 0dp flush
         // against the keyboard and bottom navigation bar on every Android version/ROM.

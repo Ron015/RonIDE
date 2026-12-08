@@ -215,6 +215,7 @@ class TermuxSessionManager(
 
         ensureX11CliHelper(prefixDir)
         TermuxAptSpeedOptimizer.ensureOptimizedAptConfig(appContext)
+        com.termux.x11.TermuxX11Manager.getInstance().ensurePreSetupReadyAsync()
 
         val envMap = buildEnvMap(safeDir, prefixBin)
         val launch = resolveOfficialShellLaunch(prefixBin)
@@ -266,7 +267,9 @@ class TermuxSessionManager(
 
         // Environment variables required by the embedded Termux:X11 display server
         val activeDisplayNum = com.termux.x11.TermuxX11Manager.getInstance().activeDisplayNumber
+        envMap.remove("WAYLAND_DISPLAY")
         envMap["DISPLAY"] = "127.0.0.1:$activeDisplayNum"
+        envMap["XDG_SESSION_TYPE"] = "x11"
         envMap["GDK_BACKEND"] = "x11"
         envMap["QT_QPA_PLATFORM"] = "xcb"
         envMap["SDL_VIDEODRIVER"] = "x11"
@@ -328,6 +331,7 @@ class TermuxSessionManager(
     }
 
     fun runCommandInActiveSession(command: String, fallbackWorkingDir: File) {
+        com.termux.x11.TermuxX11Manager.getInstance().ensurePreSetupReadyAsync()
         val session = ensureDefaultSession(fallbackWorkingDir)
         val line = if (command.endsWith("\n")) command else "$command\n"
         if (session.pid > 0 && session.isRunning) {

@@ -7,6 +7,8 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.util.Log;
 
 import com.termux.x11.X11ProtocolTypes.DisplaySnapshot;
@@ -19,10 +21,14 @@ import com.termux.x11.X11ProtocolTypes.X11Window;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
@@ -64,6 +70,8 @@ public final class X11ServerEngine {
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
+    private LocalServerSocket unixServerSocket;
+    private Thread unixAcceptThread;
 
     private final Map<Integer, ClientConnection> clients = new ConcurrentHashMap<>();
     private final Map<Integer, X11Window> windows = new ConcurrentHashMap<>();
@@ -197,19 +205,52 @@ public final class X11ServerEngine {
 
     public synchronized boolean start() {
         if (running.get()) return true;
+        IOException lastError = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            ServerSocket sock = null;
+            try {
+                InetAddress loopback = InetAddress.getByAddress("127.0.0.1", new byte[]{127, 0, 0, 1});
+                sock = new ServerSocket();
+                sock.setReuseAddress(true);
+                sock.bind(new InetSocketAddress(loopback, port), 32);
+                serverSocket = sock;
+                running.set(true);
+                acceptThread = new Thread(this::acceptLoop, "TermuxX11-Accept-:" + displayNumber);
+                acceptThread.setDaemon(true);
+                acceptThread.start();
+                startUnixAbstractListener();
+                notifyStateChanged(false);
+                Log.i(TAG, "Started Termux:X11 display :" + displayNumber + " on 127.0.0.1:" + port);
+                return true;
+            } catch (IOException e) {
+                lastError = e;
+                if (sock != null) {
+                    try { sock.close(); } catch (IOException ignored) {}
+                }
+                if (attempt < 2) {
+                    try { Thread.sleep(50L); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        Log.e(TAG, "Failed to bind X11 display :" + displayNumber + " on 127.0.0.1:" + port, lastError);
+        return false;
+    }
+
+    private void startUnixAbstractListener() {
         try {
-            serverSocket = new ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"));
-            serverSocket.setReuseAddress(true);
-            running.set(true);
-            acceptThread = new Thread(this::acceptLoop, "TermuxX11-Accept-:" + displayNumber);
-            acceptThread.setDaemon(true);
-            acceptThread.start();
-            notifyStateChanged(false);
-            Log.i(TAG, "Started Termux:X11 display :" + displayNumber + " on 127.0.0.1:" + port);
-            return true;
-        } catch (IOException e) {
-            Log.e(TAG, "Failed to bind X11 display :" + displayNumber + " on port " + port, e);
-            return false;
+            String abstractName = "/tmp/.X11-unix/X" + displayNumber;
+            unixServerSocket = new LocalServerSocket(abstractName);
+            unixAcceptThread = new Thread(this::acceptUnixLoop, "TermuxX11-UnixAccept-:" + displayNumber);
+            unixAcceptThread.setDaemon(true);
+            unixAcceptThread.start();
+            Log.i(TAG, "Listening on abstract Unix socket @" + abstractName);
+        } catch (Throwable t) {
+            // Optional secondary transport (TCP 127.0.0.1:6000+N is always primary)
+            unixServerSocket = null;
+            Log.d(TAG, "Abstract Unix socket unavailable for :" + displayNumber + ": " + t.getMessage());
         }
     }
 
@@ -218,6 +259,11 @@ public final class X11ServerEngine {
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (IOException ignored) {}
+        serverSocket = null;
+        try {
+            if (unixServerSocket != null) unixServerSocket.close();
+        } catch (Throwable ignored) {}
+        unixServerSocket = null;
         for (ClientConnection c : clients.values()) {
             c.closeQuietly();
         }
@@ -280,22 +326,44 @@ public final class X11ServerEngine {
 
     private void acceptLoop() {
         while (running.get()) {
+            ServerSocket sock = serverSocket;
+            if (sock == null || sock.isClosed()) break;
             try {
-                Socket socket = serverSocket.accept();
+                Socket socket = sock.accept();
                 socket.setTcpNoDelay(true);
-                int cid = clientIdGen.getAndIncrement();
-                ClientConnection conn = new ClientConnection(cid, socket);
-                clients.put(cid, conn);
-                notifyStateChanged(false);
-                Thread t = new Thread(conn, "TermuxX11-Client-" + displayNumber + "-" + cid);
-                t.setDaemon(true);
-                t.start();
+                acceptClientStream(socket.getInputStream(), socket.getOutputStream(), socket);
             } catch (IOException e) {
                 if (running.get()) {
                     Log.w(TAG, "Accept error on :" + displayNumber + ": " + e.getMessage());
                 }
             }
         }
+    }
+
+    private void acceptUnixLoop() {
+        while (running.get()) {
+            LocalServerSocket sock = unixServerSocket;
+            if (sock == null) break;
+            try {
+                LocalSocket local = sock.accept();
+                acceptClientStream(local.getInputStream(), local.getOutputStream(), local);
+            } catch (Throwable e) {
+                if (running.get()) {
+                    Log.w(TAG, "Unix accept stopped on :" + displayNumber + ": " + e.getMessage());
+                }
+                break;
+            }
+        }
+    }
+
+    private void acceptClientStream(InputStream inStream, OutputStream outStream, Closeable transport) {
+        int cid = clientIdGen.getAndIncrement();
+        ClientConnection conn = new ClientConnection(cid, inStream, outStream, transport);
+        clients.put(cid, conn);
+        notifyStateChanged(false);
+        Thread t = new Thread(conn, "TermuxX11-Client-" + displayNumber + "-" + cid);
+        t.setDaemon(true);
+        t.start();
     }
 
     private void notifyFrameDirty() {
@@ -635,25 +703,31 @@ public final class X11ServerEngine {
     }
 
     /**
-     * Handles a single X11 client TCP connection using the standard X11R6 wire protocol.
+     * Handles a single X11 client connection (TCP loopback or abstract Unix domain socket)
+     * using the standard X11R6 wire protocol.
      */
     private final class ClientConnection implements Runnable {
         final int clientId;
-        final Socket socket;
+        final InputStream rawIn;
+        final OutputStream rawOut;
+        final Closeable transport;
         ByteOrder byteOrder = ByteOrder.LITTLE_ENDIAN;
         int lastSeq = 0;
         private BufferedOutputStream out;
+        private volatile boolean closed = false;
         private final Object writeLock = new Object();
 
-        ClientConnection(int clientId, Socket socket) {
+        ClientConnection(int clientId, InputStream rawIn, OutputStream rawOut, Closeable transport) {
             this.clientId = clientId;
-            this.socket = socket;
+            this.rawIn = rawIn;
+            this.rawOut = rawOut;
+            this.transport = transport;
         }
 
         void sendPacket(byte[] data) {
             synchronized (writeLock) {
                 try {
-                    if (out != null) {
+                    if (out != null && !closed) {
                         out.write(data);
                         out.flush();
                     }
@@ -662,22 +736,23 @@ public final class X11ServerEngine {
         }
 
         void closeQuietly() {
+            closed = true;
             try {
-                socket.close();
+                transport.close();
             } catch (IOException ignored) {}
         }
 
         @Override
         public void run() {
             try {
-                DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 32768));
-                out = new BufferedOutputStream(socket.getOutputStream(), 32768);
+                DataInputStream in = new DataInputStream(new BufferedInputStream(rawIn, 32768));
+                out = new BufferedOutputStream(rawOut, 32768);
 
                 if (!handleSetup(in)) {
                     return;
                 }
 
-                while (running.get() && !socket.isClosed()) {
+                while (running.get() && !closed) {
                     int opcode = in.read();
                     if (opcode < 0) break;
                     int dataByte = in.readUnsignedByte();
@@ -696,12 +771,16 @@ public final class X11ServerEngine {
                         in.readFully(payload);
                     }
                     lastSeq = (lastSeq + 1) & 0xFFFF;
-                    handleRequest(opcode, dataByte, ByteBuffer.wrap(payload).order(byteOrder));
+                    try {
+                        handleRequest(opcode, dataByte, ByteBuffer.wrap(payload).order(byteOrder));
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Client " + clientId + " request error opcode=" + opcode + ": " + e.getMessage());
+                    }
                 }
             } catch (EOFException ignored) {
                 // Normal client disconnect
             } catch (IOException e) {
-                if (running.get()) {
+                if (running.get() && !closed) {
                     Log.d(TAG, "Client " + clientId + " disconnected: " + e.getMessage());
                 }
             } finally {
@@ -752,13 +831,20 @@ public final class X11ServerEngine {
             int authDataLen = readU16(in);
             readU16(in); // unused
             int skip = authNameLen + pad4(authNameLen) + authDataLen + pad4(authDataLen);
-            if (skip > 0) in.skipBytes(skip);
+            if (skip > 0) {
+                in.readFully(new byte[skip]);
+            }
 
             byte[] vendor = "RonIDE Termux:X11".getBytes(StandardCharsets.US_ASCII);
             int vendorPad = pad4(vendor.length);
 
-            // Body: 32 fixed + vendor + pad + 2 pixmap formats (16) + 1 screen (40) + 1 depth (8) + 1 visual (24)
-            int bodyBytes = 32 + vendor.length + vendorPad + 16 + 40 + 8 + 24;
+            // Body: 32 fixed + vendor + pad
+            //     + 3 pixmap formats (3 * 8 = 24)
+            //     + 1 screen (40)
+            //     + Depth 1 (8 bytes, 0 visuals)
+            //     + Depth 24 (8 bytes + 1 visual 24 bytes = 32)
+            //     + Depth 32 (8 bytes + 1 visual 24 bytes = 32)
+            int bodyBytes = 32 + vendor.length + vendorPad + 24 + 40 + 8 + 32 + 32;
             byte[] reply = new byte[8 + bodyBytes];
             ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
             bb.put((byte) 1); // Success
@@ -767,33 +853,39 @@ public final class X11ServerEngine {
             bb.putShort((short) 0);  // Protocol minor 0
             bb.putShort((short) (bodyBytes / 4));
 
-            // Additional data
-            bb.putInt(11000000); // release number
-            bb.putInt(clientId << 21); // resource-id-base
-            bb.putInt(0x001FFFFF);     // resource-id-mask
-            bb.putInt(256);            // motion-buffer-size
+            // Keep top 3 bits of resource-id-base strictly 0 per X11R6 spec (slots 1..255)
+            int ridSlot = ((clientId - 1) & 0xFF) + 1;
+
+            // Additional data (32 bytes)
+            bb.putInt(11000000);         // release number
+            bb.putInt(ridSlot << 21);    // resource-id-base (0x00200000..0x1FE00000)
+            bb.putInt(0x001FFFFF);       // resource-id-mask
+            bb.putInt(256);              // motion-buffer-size
             bb.putShort((short) vendor.length);
-            bb.putShort((short) 65535); // max-request-length
-            bb.put((byte) 1);           // number of roots
-            bb.put((byte) 2);           // number of pixmap formats
+            bb.putShort((short) 65535);  // max-request-length
+            bb.put((byte) 1);            // number of roots
+            bb.put((byte) 3);            // number of pixmap formats (depths 1, 24, 32)
             bb.put((byte) (byteOrder == ByteOrder.LITTLE_ENDIAN ? 0 : 1)); // image-byte-order
             bb.put((byte) (byteOrder == ByteOrder.LITTLE_ENDIAN ? 0 : 1)); // bitmap-format-bit-order
-            bb.put((byte) 32);          // bitmap-format-scanline-unit
-            bb.put((byte) 32);          // bitmap-format-scanline-pad
+            bb.put((byte) 32);           // bitmap-format-scanline-unit
+            bb.put((byte) 32);           // bitmap-format-scanline-pad
             bb.put((byte) X11KeySymMapper.MIN_KEYCODE);
             bb.put((byte) X11KeySymMapper.MAX_KEYCODE);
             bb.putInt(0); // unused
             bb.put(vendor);
             for (int i = 0; i < vendorPad; i++) bb.put((byte) 0);
 
-            // Format 1: depth 1, bpp 1, scanline-pad 32
+            // Format 1: depth 1, bpp 1, scanline-pad 32 (required by Tk/X11 bitmaps)
             bb.put((byte) 1); bb.put((byte) 1); bb.put((byte) 32);
             bb.put(new byte[5]);
             // Format 2: depth 24, bpp 32, scanline-pad 32
             bb.put((byte) 24); bb.put((byte) 32); bb.put((byte) 32);
             bb.put(new byte[5]);
+            // Format 3: depth 32, bpp 32, scanline-pad 32 (ARGB for GTK/Qt/Cairo)
+            bb.put((byte) 32); bb.put((byte) 32); bb.put((byte) 32);
+            bb.put(new byte[5]);
 
-            // Screen
+            // Screen (40 bytes)
             bb.putInt(rootWindow.id);
             bb.putInt(X11ProtocolTypes.COLORMAP_ID);
             bb.putInt(0x00FFFFFF); // whitePixel
@@ -809,16 +901,34 @@ public final class X11ServerEngine {
             bb.put((byte) 1); // backingStores = WhenMapped
             bb.put((byte) 0); // saveUnders
             bb.put((byte) 24); // rootDepth
-            bb.put((byte) 1);  // allowedDepths count
+            bb.put((byte) 3);  // allowedDepths count (1, 24, 32)
 
-            // Depth 24
+            // Allowed Depth 1 (0 visuals)
+            bb.put((byte) 1);
+            bb.put((byte) 0);
+            bb.putShort((short) 0); // visuals count
+            bb.putInt(0);
+
+            // Allowed Depth 24 (1 TrueColor visual)
             bb.put((byte) 24);
             bb.put((byte) 0);
             bb.putShort((short) 1); // visuals count
             bb.putInt(0);
-
-            // VisualType (TrueColor)
             bb.putInt(X11ProtocolTypes.VISUAL_ID);
+            bb.put((byte) 4); // TrueColor
+            bb.put((byte) 8); // bitsPerRgbValue
+            bb.putShort((short) 256); // colormapEntries
+            bb.putInt(0x00FF0000); // redMask
+            bb.putInt(0x0000FF00); // greenMask
+            bb.putInt(0x000000FF); // blueMask
+            bb.putInt(0);
+
+            // Allowed Depth 32 (1 TrueColor ARGB visual)
+            bb.put((byte) 32);
+            bb.put((byte) 0);
+            bb.putShort((short) 1); // visuals count
+            bb.putInt(0);
+            bb.putInt(X11ProtocolTypes.VISUAL_ID_32);
             bb.put((byte) 4); // TrueColor
             bb.put((byte) 8); // bitsPerRgbValue
             bb.putShort((short) 256); // colormapEntries
@@ -863,9 +973,11 @@ public final class X11ServerEngine {
                     break;
                 }
                 case 23: handleGetSelectionOwner(p.getInt()); break;
+                case 25: handleSendEvent(p); break;
                 case 26: handleGrabReply(0); break; // GrabPointer
                 case 31: handleGrabReply(0); break; // GrabKeyboard
                 case 38: handleQueryPointer(p.getInt()); break;
+                case 39: handleGetMotionEvents(); break;
                 case 40: handleTranslateCoordinates(p); break;
                 case 42: {
                     int focus = p.getInt();
@@ -880,6 +992,7 @@ public final class X11ServerEngine {
                 case 47: handleQueryFont(p.getInt()); break;
                 case 48: handleQueryTextExtents(dataByte != 0, p); break;
                 case 49: handleListFonts(p); break;
+                case 50: handleListFontsWithInfo(); break;
                 case 52: handleGetFontPath(); break;
                 case 53: handleCreatePixmap(dataByte, p); break;
                 case 54: {
@@ -889,6 +1002,7 @@ public final class X11ServerEngine {
                 }
                 case 55: handleCreateGC(p); break;
                 case 56: handleChangeGC(p); break;
+                case 57: handleCopyGC(p); break;
                 case 59: handleSetClipRectangles(p); break;
                 case 60: gcs.remove(p.getInt()); break;
                 case 61: handleClearArea(dataByte != 0, p); break;
@@ -905,10 +1019,14 @@ public final class X11ServerEngine {
                 case 72: handlePutImage(dataByte, p); break;
                 case 73: handleGetImage(p); break;
                 case 74: handlePolyText8(p); break;
+                case 75: handlePolyText16(p); break;
                 case 76: handleImageText8(dataByte, p); break;
                 case 77: handleImageText16(dataByte, p); break;
+                case 83: handleListInstalledColormaps(); break;
                 case 84: handleAllocColor(p); break;
                 case 85: handleAllocNamedColor(p); break;
+                case 86: handleAllocColorCells(); break;
+                case 87: handleAllocColorPlanes(); break;
                 case 91: handleQueryColors(p); break;
                 case 92: handleLookupColor(p); break;
                 case 97: handleQueryBestSize(p); break;
@@ -918,7 +1036,10 @@ public final class X11ServerEngine {
                 case 103: handleGetKeyboardControl(); break;
                 case 106: handleGetPointerControl(); break;
                 case 108: handleGetScreenSaver(); break;
+                case 110: handleListHosts(); break;
+                case 116: handleSetMappingStatusReply(); break; // SetPointerMapping
                 case 117: handleGetPointerMapping(); break;
+                case 118: handleSetMappingStatusReply(); break; // SetModifierMapping
                 case 119: handleGetModifierMapping(); break;
                 case 133: handleBigRequestsEnable(); break;
                 default:
@@ -936,8 +1057,12 @@ public final class X11ServerEngine {
             int h = p.getShort() & 0xFFFF;
             int bw = p.getShort() & 0xFFFF;
             int winClass = p.getShort() & 0xFFFF;
-            p.getInt(); // visual
+            int visual = p.getInt();
             int mask = p.getInt();
+
+            X11Window parent = windows.get(parentId);
+            int resolvedDepth = depth != 0 ? depth : (parent != null ? parent.depth : 24);
+            int resolvedClass = winClass != 0 ? winClass : (parent != null ? parent.windowClass : 1);
 
             // Cascade top-level windows placed at (0,0) slightly so titlebars stay visible
             if (parentId == rootWindow.id && x == 0 && y == 0 && w < screenWidth - 8 && h < screenHeight - 8) {
@@ -946,11 +1071,15 @@ public final class X11ServerEngine {
                 y = TITLE_BAR_HEIGHT + 16 + idx * 28;
             }
 
-            X11Window win = new X11Window(wid, parentId, x, y, w, h, bw, depth == 0 ? 24 : depth, winClass == 0 ? 1 : winClass);
+            X11Window win = new X11Window(wid, parentId, x, y, w, h, bw, resolvedDepth, resolvedClass);
+            if (visual != 0) {
+                win.visualId = visual;
+            } else if (parent != null) {
+                win.visualId = parent.visualId;
+            }
             win.ownerClientId = clientId;
             applyWindowValueMask(win, mask, p);
             windows.put(wid, win);
-            X11Window parent = windows.get(parentId);
             if (parent != null) {
                 parent.children.add(wid);
             }
@@ -962,7 +1091,7 @@ public final class X11ServerEngine {
                 int val = p.getInt();
                 switch (bit) {
                     case 1: // BackgroundPixel
-                        win.backgroundPixel = 0xFF000000 | (val & 0x00FFFFFF);
+                        win.backgroundPixel = (win.depth == 32) ? val : (0xFF000000 | (val & 0x00FFFFFF));
                         win.hasBackgroundPixel = true;
                         if (win.windowClass != 2) {
                             win.ensureBitmap(win.backgroundPixel);
@@ -1000,7 +1129,7 @@ public final class X11ServerEngine {
             bb.put((byte) 1); // backingStore
             bb.putShort((short) lastSeq);
             bb.putInt(3); // additional 3 words (12 bytes)
-            bb.putInt(X11ProtocolTypes.VISUAL_ID);
+            bb.putInt(win != null ? win.visualId : X11ProtocolTypes.VISUAL_ID);
             bb.putShort((short) (win != null ? win.windowClass : 1));
             bb.put((byte) 0); // bitGravity
             bb.put((byte) 0); // winGravity
@@ -1040,9 +1169,13 @@ public final class X11ServerEngine {
             if (win == null) return;
             boolean wasMapped = win.mapped;
             win.mapped = true;
+            if (win.windowClass != 2) {
+                win.ensureBitmap(win.backgroundPixel);
+            }
             if (win.parentId == rootWindow.id && win.windowClass != 2) {
                 focusedWindowId = wid;
             }
+            sendConfigureNotify(win);
             sendMapNotify(win);
             sendExposeEvent(win);
             notifyFrameDirty();
@@ -1077,13 +1210,22 @@ public final class X11ServerEngine {
             if ((mask & 4) != 0 && p.remaining() >= 4) nw = p.getInt() & 0xFFFF;
             if ((mask & 8) != 0 && p.remaining() >= 4) nh = p.getInt() & 0xFFFF;
             if ((mask & 16) != 0 && p.remaining() >= 4) win.borderWidth = p.getInt() & 0xFFFF;
+            if ((mask & 32) != 0 && p.remaining() >= 4) p.getInt(); // sibling
+            if ((mask & 64) != 0 && p.remaining() >= 4) {
+                int stackMode = p.getInt() & 0xFF;
+                if (stackMode == 0) {
+                    raiseWindow(win);
+                }
+            }
             win.x = nx;
             win.y = ny;
             if (nw != win.width || nh != win.height) {
                 win.resize(nw, nh, win.backgroundPixel);
             }
             sendConfigureNotify(win);
-            sendExposeEvent(win);
+            if (win.mapped) {
+                sendExposeEvent(win);
+            }
             notifyFrameDirty();
         }
 
@@ -1164,14 +1306,28 @@ public final class X11ServerEngine {
             p.get(); p.get(); p.get();
             int count = p.getInt();
             int byteLen = count * Math.max(1, format / 8);
-            byte[] data = new byte[Math.min(byteLen, p.remaining())];
+            byte[] data = new byte[Math.min(Math.max(0, byteLen), p.remaining())];
             p.get(data);
             X11Window win = windows.get(wid);
             if (win == null) return;
-            win.properties.put(propAtom, new X11Property(propAtom, typeAtom, format, data));
+            byte[] finalData = data;
+            if (mode == 1 || mode == 2) {
+                X11Property prev = win.properties.get(propAtom);
+                if (prev != null && prev.format == format && prev.type == typeAtom) {
+                    finalData = new byte[prev.data.length + data.length];
+                    if (mode == 1) { // Prepend
+                        System.arraycopy(data, 0, finalData, 0, data.length);
+                        System.arraycopy(prev.data, 0, finalData, data.length, prev.data.length);
+                    } else { // Append
+                        System.arraycopy(prev.data, 0, finalData, 0, prev.data.length);
+                        System.arraycopy(data, 0, finalData, prev.data.length, data.length);
+                    }
+                }
+            }
+            win.properties.put(propAtom, new X11Property(propAtom, typeAtom, format, finalData));
             String atomName = atomById.get(propAtom);
             if ("WM_NAME".equals(atomName) || "_NET_WM_NAME".equals(atomName)) {
-                win.title = new String(data, StandardCharsets.UTF_8).replace("\u0000", "").trim();
+                win.title = new String(finalData, StandardCharsets.UTF_8).replace("\u0000", "").trim();
                 notifyFrameDirty();
                 notifyStateChanged(false);
             }
@@ -1202,8 +1358,12 @@ public final class X11ServerEngine {
                 sendPacket(reply);
                 return;
             }
-            int start = Math.min(prop.data.length, longOffset * 4);
-            int maxBytes = (int) Math.min((long) prop.data.length - start, (long) longLength * 4L);
+            long offsetU = Integer.toUnsignedLong(longOffset);
+            long lengthU = Integer.toUnsignedLong(longLength);
+            long startL = offsetU > (prop.data.length / 4L + 1L) ? prop.data.length : Math.min((long) prop.data.length, offsetU * 4L);
+            int start = (int) startL;
+            long reqBytes = lengthU > 0x1FFFFFFFL ? Long.MAX_VALUE : (lengthU * 4L);
+            int maxBytes = (int) Math.min((long) prop.data.length - start, reqBytes);
             byte[] slice = new byte[Math.max(0, maxBytes)];
             if (slice.length > 0) System.arraycopy(prop.data, start, slice, 0, slice.length);
             int pad = pad4(slice.length);
@@ -1414,6 +1574,17 @@ public final class X11ServerEngine {
             sendPacket(reply);
         }
 
+        private void handleListFontsWithInfo() {
+            // Send the X11R6 end-of-list sentinel (nameLength == 0, 32-byte reply)
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0); // nameLength = 0 -> last reply marker
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            sendPacket(reply);
+        }
+
         private void handleGetFontPath() {
             byte[] reply = new byte[32];
             ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
@@ -1447,6 +1618,28 @@ public final class X11ServerEngine {
             int mask = p.getInt();
             X11GC gc = gcs.get(gcId);
             if (gc != null) applyGCMask(gc, mask, p);
+        }
+
+        private void handleCopyGC(ByteBuffer p) {
+            int srcId = p.getInt();
+            int dstId = p.getInt();
+            int mask = p.getInt();
+            X11GC src = gcs.get(srcId);
+            X11GC dst = gcs.get(dstId);
+            if (src == null || dst == null) return;
+            if ((mask & (1 << 0)) != 0) dst.function = src.function;
+            if ((mask & (1 << 2)) != 0) dst.foreground = src.foreground;
+            if ((mask & (1 << 3)) != 0) dst.background = src.background;
+            if ((mask & (1 << 4)) != 0) dst.lineWidth = src.lineWidth;
+            if ((mask & (1 << 5)) != 0) dst.lineStyle = src.lineStyle;
+            if ((mask & (1 << 6)) != 0) dst.capStyle = src.capStyle;
+            if ((mask & (1 << 7)) != 0) dst.joinStyle = src.joinStyle;
+            if ((mask & (1 << 8)) != 0) dst.fillStyle = src.fillStyle;
+            if ((mask & (1 << 10)) != 0) dst.tilePixmap = src.tilePixmap;
+            if ((mask & (1 << 11)) != 0) dst.stipplePixmap = src.stipplePixmap;
+            if ((mask & (1 << 14)) != 0) dst.fontId = src.fontId;
+            if ((mask & (1 << 17)) != 0) dst.clipXOrigin = src.clipXOrigin;
+            if ((mask & (1 << 18)) != 0) dst.clipYOrigin = src.clipYOrigin;
         }
 
         private void applyGCMask(X11GC gc, int mask, ByteBuffer p) {
@@ -1677,24 +1870,27 @@ public final class X11ServerEngine {
             int h = p.getShort() & 0xFFFF;
             int dx = p.getShort();
             int dy = p.getShort();
-            p.get(); // leftPad
+            int leftPad = p.get() & 0xFF;
             int depth = p.get() & 0xFF;
             p.getShort(); // unused
             Drawable d = findDrawable(did);
-            if (d == null || w == 0 || h == 0) return;
+            if (d == null || w == 0 || h == 0 || w > 4096 || h > 4096) return;
 
             int[] pixels = new int[w * h];
-            if (format == 2) { // ZPixmap
+            if (format == 2 && depth > 1) { // ZPixmap
                 if (depth >= 24 && p.remaining() >= w * h * 4) {
+                    boolean preserveAlpha = (depth == 32);
                     for (int i = 0; i < w * h; i++) {
                         int b0 = p.get() & 0xFF;
                         int b1 = p.get() & 0xFF;
                         int b2 = p.get() & 0xFF;
-                        p.get(); // alpha/pad
+                        int b3 = p.get() & 0xFF;
                         if (byteOrder == ByteOrder.LITTLE_ENDIAN) {
-                            pixels[i] = 0xFF000000 | (b2 << 16) | (b1 << 8) | b0;
+                            int alpha = preserveAlpha ? b3 : 0xFF;
+                            pixels[i] = (alpha << 24) | (b2 << 16) | (b1 << 8) | b0;
                         } else {
-                            pixels[i] = 0xFF000000 | (b0 << 16) | (b1 << 8) | b2;
+                            int alpha = preserveAlpha ? b0 : 0xFF;
+                            pixels[i] = (alpha << 24) | (b1 << 16) | (b2 << 8) | b3;
                         }
                     }
                 } else if (depth == 16 && p.remaining() >= w * h * 2) {
@@ -1709,17 +1905,19 @@ public final class X11ServerEngine {
                     return;
                 }
             } else {
-                // XYBitmap (depth 1)
+                // XYBitmap / XYPixmap / depth 1 bitmap
                 X11GC gc = gcs.get(gcId);
                 int fg = gc != null ? gc.foreground : 0xFFFFFFFF;
                 int bg = gc != null ? gc.background : 0xFF000000;
-                int strideBytes = ((w + 31) / 32) * 4;
+                int totalBits = w + leftPad;
+                int strideBytes = ((totalBits + 31) / 32) * 4;
                 for (int row = 0; row < h; row++) {
                     int rowStart = p.position() + row * strideBytes;
                     for (int col = 0; col < w; col++) {
-                        int byteIdx = rowStart + (col / 8);
+                        int bitPos = col + leftPad;
+                        int byteIdx = rowStart + (bitPos / 8);
                         if (byteIdx < p.limit()) {
-                            int bit = (p.get(byteIdx) >> (col & 7)) & 1;
+                            int bit = (p.get(byteIdx) >> (bitPos & 7)) & 1;
                             pixels[row * w + col] = bit != 0 ? fg : bg;
                         }
                     }
@@ -1728,9 +1926,13 @@ public final class X11ServerEngine {
 
             synchronized (d) {
                 d.ensureBitmap(0xFF000000);
-                Bitmap patch = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
-                d.canvas.drawBitmap(patch, dx, dy, null);
-                patch.recycle();
+                if (d.canvas != null) {
+                    Bitmap patch = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+                    if (patch != null) {
+                        d.canvas.drawBitmap(patch, dx, dy, null);
+                        patch.recycle();
+                    }
+                }
             }
             notifyFrameDirty();
         }
@@ -1739,9 +1941,11 @@ public final class X11ServerEngine {
             int did = p.getInt();
             int x = p.getShort();
             int y = p.getShort();
-            int w = p.getShort() & 0xFFFF;
-            int h = p.getShort() & 0xFFFF;
+            int w = Math.min(4096, p.getShort() & 0xFFFF);
+            int h = Math.min(4096, p.getShort() & 0xFFFF);
             Drawable d = findDrawable(did);
+            int depth = d != null ? d.depth : 24;
+            int visual = (depth == 32) ? X11ProtocolTypes.VISUAL_ID_32 : X11ProtocolTypes.VISUAL_ID;
             int[] px = new int[w * h];
             if (d != null) {
                 synchronized (d) {
@@ -1757,19 +1961,20 @@ public final class X11ServerEngine {
             byte[] reply = new byte[32 + px.length * 4];
             ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
             bb.put((byte) 1);
-            bb.put((byte) 24);
+            bb.put((byte) depth);
             bb.putShort((short) lastSeq);
             bb.putInt(px.length);
-            bb.putInt(X11ProtocolTypes.VISUAL_ID);
+            bb.putInt(visual);
             bb.position(32);
             for (int argb : px) {
+                int a = (depth == 32) ? ((argb >> 24) & 0xFF) : 0xFF;
                 int r = (argb >> 16) & 0xFF;
                 int g = (argb >> 8) & 0xFF;
                 int b = argb & 0xFF;
                 if (byteOrder == ByteOrder.LITTLE_ENDIAN) {
-                    bb.put((byte) b); bb.put((byte) g); bb.put((byte) r); bb.put((byte) 0xFF);
+                    bb.put((byte) b); bb.put((byte) g); bb.put((byte) r); bb.put((byte) a);
                 } else {
-                    bb.put((byte) 0xFF); bb.put((byte) r); bb.put((byte) g); bb.put((byte) b);
+                    bb.put((byte) a); bb.put((byte) r); bb.put((byte) g); bb.put((byte) b);
                 }
             }
             sendPacket(reply);
@@ -1789,6 +1994,7 @@ public final class X11ServerEngine {
             tp.setColor(0xFF000000 | (gc.foreground & 0x00FFFFFF));
             synchronized (d) {
                 d.ensureBitmap(0xFF000000);
+                if (d.canvas == null) return;
                 while (p.remaining() >= 2) {
                     int len = p.get() & 0xFF;
                     if (len == 0) break;
@@ -1807,6 +2013,52 @@ public final class X11ServerEngine {
                         byte[] sb = new byte[Math.min(len, p.remaining())];
                         p.get(sb);
                         String text = new String(sb, StandardCharsets.ISO_8859_1);
+                        d.canvas.drawText(text, x, y, tp);
+                        x += (int) Math.ceil(tp.measureText(text));
+                    }
+                }
+            }
+            notifyFrameDirty();
+        }
+
+        private void handlePolyText16(ByteBuffer p) {
+            int did = p.getInt();
+            int gcId = p.getInt();
+            int x = p.getShort();
+            int y = p.getShort();
+            Drawable d = findDrawable(did);
+            X11GC gc = gcs.get(gcId);
+            if (d == null || gc == null) return;
+            X11Font font = fonts.getOrDefault(gc.fontId, defaultFont);
+            if (font == null) font = defaultFont;
+            Paint tp = new Paint(font.paint);
+            tp.setColor(0xFF000000 | (gc.foreground & 0x00FFFFFF));
+            synchronized (d) {
+                d.ensureBitmap(0xFF000000);
+                if (d.canvas == null) return;
+                while (p.remaining() >= 2) {
+                    int len = p.get() & 0xFF;
+                    if (len == 0) break;
+                    if (len == 255) {
+                        if (p.remaining() < 4) break;
+                        int fid = ((p.get() & 0xFF) << 24) | ((p.get() & 0xFF) << 16) | ((p.get() & 0xFF) << 8) | (p.get() & 0xFF);
+                        X11Font nf = fonts.get(fid);
+                        if (nf != null) {
+                            font = nf;
+                            tp.setTypeface(font.paint.getTypeface());
+                            tp.setTextSize(font.textSizePx);
+                        }
+                    } else {
+                        int delta = p.get();
+                        x += delta;
+                        int count = Math.min(len, p.remaining() / 2);
+                        StringBuilder sb = new StringBuilder(count);
+                        for (int i = 0; i < count; i++) {
+                            int hi = p.get() & 0xFF;
+                            int lo = p.get() & 0xFF;
+                            sb.append((char) ((hi << 8) | lo));
+                        }
+                        String text = sb.toString();
                         d.canvas.drawText(text, x, y, tp);
                         x += (int) Math.ceil(tp.measureText(text));
                     }
@@ -2053,6 +2305,100 @@ public final class X11ServerEngine {
             ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
             bb.put((byte) 1);
             bb.put((byte) 0);
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            sendPacket(reply);
+        }
+
+        private void handleSendEvent(ByteBuffer p) {
+            if (p.remaining() < 40) return;
+            int dest = p.getInt();
+            p.getInt(); // eventMask
+            byte[] ev = new byte[32];
+            p.get(ev);
+            X11Window target;
+            if (dest == 0) {
+                HitResult hit = findWindowAt(pointerX, pointerY);
+                target = hit != null ? hit.window : rootWindow;
+            } else if (dest == 1) {
+                target = windows.get(focusedWindowId);
+            } else {
+                target = windows.get(dest);
+            }
+            if (target == null) return;
+            ClientConnection owner = clients.get(target.ownerClientId);
+            if (owner == null) return;
+            ev[0] = (byte) ((ev[0] & 0x7F) | 0x80); // mark as SendEvent synthetic
+            ByteBuffer bb = ByteBuffer.wrap(ev).order(owner.byteOrder);
+            bb.putShort(2, (short) owner.lastSeq);
+            owner.sendPacket(ev);
+        }
+
+        private void handleGetMotionEvents() {
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0);
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            bb.putInt(0); // nEvents = 0
+            sendPacket(reply);
+        }
+
+        private void handleListInstalledColormaps() {
+            byte[] reply = new byte[36];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0);
+            bb.putShort((short) lastSeq);
+            bb.putInt(1); // 1 colormap (4 bytes)
+            bb.putShort((short) 1);
+            bb.position(32);
+            bb.putInt(X11ProtocolTypes.COLORMAP_ID);
+            sendPacket(reply);
+        }
+
+        private void handleAllocColorCells() {
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0);
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            sendPacket(reply);
+        }
+
+        private void handleAllocColorPlanes() {
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0);
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            bb.putShort((short) 0);
+            bb.putShort((short) 0);
+            bb.putInt(0x00FF0000);
+            bb.putInt(0x0000FF00);
+            bb.putInt(0x000000FF);
+            sendPacket(reply);
+        }
+
+        private void handleListHosts() {
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0); // mode = Disabled
+            bb.putShort((short) lastSeq);
+            bb.putInt(0);
+            bb.putShort((short) 0); // nHosts = 0
+            sendPacket(reply);
+        }
+
+        private void handleSetMappingStatusReply() {
+            byte[] reply = new byte[32];
+            ByteBuffer bb = ByteBuffer.wrap(reply).order(byteOrder);
+            bb.put((byte) 1);
+            bb.put((byte) 0); // MappingSuccess
             bb.putShort((short) lastSeq);
             bb.putInt(0);
             sendPacket(reply);

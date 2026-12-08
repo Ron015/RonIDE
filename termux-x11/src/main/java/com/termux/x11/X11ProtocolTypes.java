@@ -20,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class X11ProtocolTypes {
 
     public static final int VISUAL_ID = 0x21;
+    public static final int VISUAL_ID_32 = 0x22;
     public static final int COLORMAP_ID = 0x20;
     public static final int ROOT_WINDOW_ID = 0x01;
 
@@ -85,6 +86,9 @@ public final class X11ProtocolTypes {
             if (bitmap == null || bitmap.isRecycled() || bitmap.getWidth() != width || bitmap.getHeight() != height) {
                 Bitmap old = bitmap;
                 Bitmap next = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                if (next == null) {
+                    return;
+                }
                 Canvas c = new Canvas(next);
                 c.drawColor(fillColor);
                 if (old != null && !old.isRecycled()) {
@@ -127,6 +131,7 @@ public final class X11ProtocolTypes {
         public int y;
         public int borderWidth;
         public int windowClass; // 1 = InputOutput, 2 = InputOnly
+        public int visualId = VISUAL_ID;
         public int backgroundPixel = 0xFF1E222B;
         public boolean hasBackgroundPixel = false;
         public boolean mapped = false;
@@ -144,8 +149,9 @@ public final class X11ProtocolTypes {
             this.y = y;
             this.borderWidth = borderWidth;
             this.windowClass = windowClass;
-            if (windowClass != 2) {
-                ensureBitmap(backgroundPixel);
+            this.visualId = (depth == 32) ? VISUAL_ID_32 : VISUAL_ID;
+            if (windowClass != 2 && id != ROOT_WINDOW_ID) {
+                ensureBitmap(depth == 32 ? Color.TRANSPARENT : backgroundPixel);
             }
         }
     }

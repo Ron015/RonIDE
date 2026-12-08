@@ -13,6 +13,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -26,10 +27,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Multi-display Termux:X11 server orchestrator.
- * Pre-initializes primary Display `:0` (`127.0.0.1:6000`) silently in the background with zero
- * UI clutter, supports creating/switching/stopping multiple concurrent displays (`:0`, `:1`, `:2`...),
- * listens on localhost control port `6099` for CLI `termux-x11` commands from bash, and notifies
- * the host app to show the GUI display automatically only when a GUI window is mapped or requested.
+ * Pre-initializes primary Display `:0` (`127.0.0.1:6000` and abstract `@/tmp/.X11-unix/X0`)
+ * silently in the background with zero UI clutter, supports creating/switching/stopping multiple
+ * concurrent displays (`:0`, `:1`, `:2`...), listens on localhost control port `6099` for CLI
+ * `termux-x11` commands from bash, and notifies the host app to show the GUI display automatically
+ * only when a GUI window is mapped or requested.
  */
 public final class TermuxX11Manager implements X11ServerEngine.Listener {
 
@@ -52,20 +54,67 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
     private final Map<Integer, X11ServerEngine> displays = new TreeMap<>();
     private final CopyOnWriteArrayList<HostListener> hostListeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean controlRunning = new AtomicBoolean(false);
+    private final AtomicBoolean asyncBootInFlight = new AtomicBoolean(false);
     private ServerSocket controlSocket;
     private volatile int activeDisplayNumber = 0;
 
     private TermuxX11Manager() {}
 
     /**
-     * Pre-sets up Display `:0` and the `termux-x11` local control bridge silently in the background.
-     * Does NOT show any GUI screen until an X11 GUI client maps a window or `termux-x11` requests it.
+     * Non-blocking starter safe to call from the Android main thread (e.g. Activity.onCreate).
      */
-    public synchronized void ensurePreSetupReady() {
-        startControlBridge();
-        if (!displays.containsKey(0)) {
-            createOrGetDisplay(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    public void ensurePreSetupReadyAsync() {
+        X11ServerEngine current = getDisplay(activeDisplayNumber);
+        if (current != null && current.isRunning() && controlRunning.get()) {
+            return;
         }
+        if (!asyncBootInFlight.compareAndSet(false, true)) return;
+        Thread t = new Thread(() -> {
+            try {
+                ensurePreSetupReady();
+            } finally {
+                asyncBootInFlight.set(false);
+            }
+        }, "TermuxX11-Bootstrap");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Pre-sets up Display `:0` and the `termux-x11` local control bridge silently in the background.
+     * Automatically recovers stopped displays and falls back to `:1`..`:15` if port 6000 is occupied
+     * by another process on the device. Must be called off the Android main thread.
+     *
+     * @return the display number that is actively bound and listening.
+     */
+    public synchronized int ensurePreSetupReady() {
+        startControlBridge();
+        X11ServerEngine current = displays.get(activeDisplayNumber);
+        if (current != null && current.isRunning()) {
+            return current.displayNumber;
+        }
+        // Always prefer Display :0 (standard port 6000)
+        X11ServerEngine d0 = createOrGetDisplay(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        if (d0 != null && d0.isRunning()) {
+            activeDisplayNumber = 0;
+            return 0;
+        }
+        // Fallback to first free display :1..:15 if port 6000 is held by another app
+        for (int cand = 1; cand <= 15; cand++) {
+            X11ServerEngine alt = createOrGetDisplay(cand, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+            if (alt != null && alt.isRunning()) {
+                activeDisplayNumber = cand;
+                emitUpdated();
+                Log.w(TAG, "Port 6000 unavailable; bound fallback X11 display :" + cand + " on 127.0.0.1:" + alt.port);
+                return cand;
+            }
+        }
+        return activeDisplayNumber;
+    }
+
+    public synchronized boolean isActiveDisplayRunning() {
+        X11ServerEngine eng = displays.get(activeDisplayNumber);
+        return eng != null && eng.isRunning();
     }
 
     public void addHostListener(@NonNull HostListener listener) {
@@ -83,26 +132,41 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
         int safeNum = Math.max(0, Math.min(displayNumber, 15));
         X11ServerEngine existing = displays.get(safeNum);
         if (existing != null) {
-            if (!existing.isRunning()) existing.start();
-            return existing;
+            if (existing.isRunning()) {
+                return existing;
+            }
+            if (existing.start()) {
+                emitUpdated();
+                return existing;
+            }
+            // Existing entry failed to restart; dispose stale entry so callers don't think it's alive
+            existing.removeListener(this);
+            displays.remove(safeNum);
         }
         X11ServerEngine engine = new X11ServerEngine(safeNum, width, height);
         engine.addListener(this);
-        engine.start();
+        if (!engine.start()) {
+            engine.removeListener(this);
+            return null;
+        }
         displays.put(safeNum, engine);
         emitUpdated();
         return engine;
     }
 
     public synchronized X11ServerEngine createNextDisplay() {
-        int next = 0;
-        while (displays.containsKey(next) && next < 15) {
-            next++;
+        for (int cand = 0; cand <= 15; cand++) {
+            if (!displays.containsKey(cand)) {
+                X11ServerEngine created = createOrGetDisplay(cand, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+                if (created != null && created.isRunning()) {
+                    activeDisplayNumber = created.displayNumber;
+                    emitUpdated();
+                    return created;
+                }
+            }
         }
-        X11ServerEngine created = createOrGetDisplay(next, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        activeDisplayNumber = created.displayNumber;
-        emitUpdated();
-        return created;
+        int active = ensurePreSetupReady();
+        return displays.get(active);
     }
 
     @Nullable
@@ -136,8 +200,8 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
         }
         if (displays.isEmpty()) {
             // Keep :0 pre-setup alive when all extra displays are closed
-            createOrGetDisplay(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-            activeDisplayNumber = 0;
+            int bound = ensurePreSetupReady();
+            activeDisplayNumber = bound;
         } else if (activeDisplayNumber == displayNumber) {
             activeDisplayNumber = displays.keySet().iterator().next();
         }
@@ -160,13 +224,15 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
     }
 
     public void requestShowDisplay(int displayNumber) {
+        int resolved;
         synchronized (this) {
-            createOrGetDisplay(displayNumber, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-            activeDisplayNumber = displayNumber;
+            X11ServerEngine eng = createOrGetDisplay(displayNumber, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+            resolved = (eng != null && eng.isRunning()) ? eng.displayNumber : ensurePreSetupReady();
+            activeDisplayNumber = resolved;
         }
         emitUpdated();
         for (HostListener l : hostListeners) {
-            l.onGuiDisplayNeeded(displayNumber);
+            l.onGuiDisplayNeeded(resolved);
         }
     }
 
@@ -200,10 +266,13 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
         if (!controlRunning.compareAndSet(false, true)) return;
         Thread t = new Thread(() -> {
             try {
-                controlSocket = new ServerSocket(CONTROL_PORT, 16, InetAddress.getByName("127.0.0.1"));
-                controlSocket.setReuseAddress(true);
+                InetAddress loopback = InetAddress.getByAddress("127.0.0.1", new byte[]{127, 0, 0, 1});
+                ServerSocket sock = new ServerSocket();
+                sock.setReuseAddress(true);
+                sock.bind(new InetSocketAddress(loopback, CONTROL_PORT), 16);
+                controlSocket = sock;
                 while (controlRunning.get()) {
-                    try (Socket client = controlSocket.accept();
+                    try (Socket client = sock.accept();
                          BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
                          PrintWriter writer = new PrintWriter(new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
                         String line = reader.readLine();
@@ -238,6 +307,11 @@ public final class TermuxX11Manager implements X11ServerEngine.Listener {
         switch (verb) {
             case "START": {
                 X11ServerEngine eng = createOrGetDisplay(disp, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+                if (eng == null) {
+                    int fallback = ensurePreSetupReady();
+                    eng = getDisplay(fallback);
+                }
+                if (eng == null) return "ERR UNABLE TO BIND X11 DISPLAY :" + disp;
                 return "OK DISPLAY=127.0.0.1:" + eng.displayNumber + " (port " + eng.port + ")";
             }
             case "SHOW": {
