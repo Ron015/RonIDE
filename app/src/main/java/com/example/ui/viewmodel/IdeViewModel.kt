@@ -297,6 +297,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         if (tab == DrawerTab.GIT) refreshGit()
         if (tab == DrawerTab.EXTENSIONS) {
             terminalController.ensureRepoCatalogLoaded()
+            terminalController.refreshInstalledRuntimes()
         }
     }
 

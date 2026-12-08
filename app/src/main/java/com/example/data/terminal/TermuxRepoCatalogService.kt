@@ -34,9 +34,19 @@ enum class TermuxAptRepo(val id: String, val label: String, val shortBadge: Stri
     TUR("tur", "TUR", "TUR")
 }
 
+data class InstalledDpkgInfo(
+    val name: String,
+    val version: String,
+    val installedSizeKb: Long,
+    val section: String,
+    val homepage: String,
+    val description: String
+)
+
 data class TermuxRepoSyncResult(
     val packages: List<TermuxExtensionPkg>,
     val installedDpkgNames: Set<String>,
+    val installedDpkgEntries: List<InstalledDpkgInfo> = emptyList(),
     val arch: String,
     val sourceLabel: String,
     val totalRepoCount: Int,
@@ -192,37 +202,168 @@ object TermuxRepoCatalogService {
     }
 
     /**
-     * Parses `$PREFIX/var/lib/dpkg/status` to get the exact set of all installed Termux APT package names.
+     * Parses `$PREFIX/var/lib/dpkg/status` to get full metadata for every installed Termux APT package.
      */
-    fun readInstalledDpkgPackages(): Set<String> {
-        val statusFile = File(TermuxConstants.TERMUX_PREFIX_DIR, "var/lib/dpkg/status")
-        if (!statusFile.exists() || !statusFile.isFile) return emptySet()
-        val installed = HashSet<String>(128)
+    fun readInstalledDpkgEntries(
+        statusFile: File = File(TermuxConstants.TERMUX_PREFIX_DIR, "var/lib/dpkg/status")
+    ): List<InstalledDpkgInfo> {
+        if (!statusFile.exists() || !statusFile.isFile) return emptyList()
+        val installed = ArrayList<InstalledDpkgInfo>(128)
+        val seen = HashSet<String>(128)
         runCatching {
             BufferedReader(InputStreamReader(FileInputStream(statusFile), Charsets.UTF_8), 16 * 1024).use { reader ->
                 var currentPkg: String? = null
                 var isInstalled = false
+                var version = ""
+                var sizeKb = 0L
+                var section = ""
+                var homepage = ""
+                var description = ""
+
+                fun flush() {
+                    val pkgName = currentPkg
+                    if (!pkgName.isNullOrBlank() && isInstalled && seen.add(pkgName)) {
+                        installed.add(
+                            InstalledDpkgInfo(
+                                name = pkgName,
+                                version = version,
+                                installedSizeKb = sizeKb,
+                                section = section,
+                                homepage = homepage,
+                                description = description.ifBlank { "Installed Linux package ($pkgName)" }
+                            )
+                        )
+                    }
+                    currentPkg = null
+                    isInstalled = false
+                    version = ""
+                    sizeKb = 0L
+                    section = ""
+                    homepage = ""
+                    description = ""
+                }
+
                 var line = reader.readLine()
                 while (line != null) {
                     if (line.isEmpty()) {
-                        if (currentPkg != null && isInstalled) {
-                            installed.add(currentPkg)
+                        flush()
+                    } else if (line[0] != ' ' && line[0] != '\t') {
+                        val colon = line.indexOf(':')
+                        if (colon > 0) {
+                            val key = line.substring(0, colon)
+                            val value = line.substring(colon + 1).trim()
+                            when (key) {
+                                "Package" -> currentPkg = value
+                                "Status" -> isInstalled = value.contains("installed") &&
+                                    !value.contains("deinstall") &&
+                                    !value.contains("not-installed")
+                                "Version" -> version = value
+                                "Installed-Size" -> sizeKb = value.toLongOrNull() ?: 0L
+                                "Section" -> section = value
+                                "Homepage" -> homepage = value
+                                "Description" -> description = value
+                            }
                         }
-                        currentPkg = null
-                        isInstalled = false
-                    } else if (line.startsWith("Package:")) {
-                        currentPkg = line.substring(8).trim()
-                    } else if (line.startsWith("Status:")) {
-                        isInstalled = line.contains("installed") && !line.contains("deinstall") && !line.contains("not-installed")
                     }
                     line = reader.readLine()
                 }
-                if (currentPkg != null && isInstalled) {
-                    installed.add(currentPkg)
-                }
+                flush()
             }
         }
         return installed
+    }
+
+    /**
+     * Parses `$PREFIX/var/lib/dpkg/status` to get the exact set of all installed Termux APT package names.
+     */
+    fun readInstalledDpkgPackages(
+        statusFile: File = File(TermuxConstants.TERMUX_PREFIX_DIR, "var/lib/dpkg/status")
+    ): Set<String> = readInstalledDpkgEntries(statusFile).mapTo(HashSet()) { it.name }
+
+    /**
+     * Ensures every installed package from `dpkg/status` is present in [packages] (even when offline
+     * or for locally installed packages) and enriches missing version/size fields from dpkg metadata.
+     */
+    fun mergeInstalledDpkgEntries(
+        packages: List<TermuxExtensionPkg>,
+        installedEntries: List<InstalledDpkgInfo>
+    ): List<TermuxExtensionPkg> {
+        if (installedEntries.isEmpty()) return packages
+        val byName = HashMap<String, InstalledDpkgInfo>(installedEntries.size * 2)
+        for (entry in installedEntries) {
+            byName[entry.name] = entry
+        }
+        val representedNames = HashSet<String>(packages.size + 32)
+        val enriched = ArrayList<TermuxExtensionPkg>(packages.size + installedEntries.size)
+        for (pkg in packages) {
+            val tokens = extractPkgTokens(pkg)
+            representedNames.addAll(tokens)
+            val dpkgInfo = tokens.firstNotNullOfOrNull { byName[it] }
+            if (dpkgInfo != null && (pkg.version.isBlank() || pkg.installedSizeKb <= 0L)) {
+                enriched.add(
+                    pkg.copy(
+                        version = pkg.version.ifBlank { dpkgInfo.version },
+                        installedSizeKb = if (pkg.installedSizeKb > 0L) pkg.installedSizeKb else dpkgInfo.installedSizeKb,
+                        section = pkg.section.ifBlank { dpkgInfo.section },
+                        homepage = pkg.homepage.ifBlank { dpkgInfo.homepage }
+                    )
+                )
+            } else {
+                enriched.add(pkg)
+            }
+        }
+
+        val extras = ArrayList<TermuxExtensionPkg>()
+        for (entry in installedEntries) {
+            if (entry.name in representedNames) continue
+            val raw = RawAptPkg(
+                name = entry.name,
+                repo = TermuxAptRepo.MAIN,
+                version = entry.version,
+                installedSizeKb = entry.installedSizeKb,
+                section = entry.section,
+                homepage = entry.homepage,
+                description = entry.description
+            )
+            val tab = classifyPackageTab(raw)
+            val category = when (tab) {
+                TermuxCatalogTab.LANGUAGES -> TermuxPkgCategory.LANGUAGES
+                TermuxCatalogTab.EXTENSIONS -> TermuxPkgCategory.DEV_TOOLS
+                TermuxCatalogTab.LIBS -> TermuxPkgCategory.DEV_TOOLS
+            }
+            extras.add(
+                TermuxExtensionPkg(
+                    id = "dpkg_${entry.name}",
+                    displayName = entry.name,
+                    pkgName = entry.name,
+                    description = entry.description,
+                    category = category,
+                    tab = tab,
+                    repo = TermuxAptRepo.MAIN,
+                    version = entry.version,
+                    installedSizeKb = entry.installedSizeKb,
+                    section = entry.section,
+                    homepage = entry.homepage,
+                    isFeatured = entry.name in FEATURED_EXTENSION_NAMES,
+                    language = null,
+                    binaries = listOf(entry.name),
+                    installCommand = "pkg install -y ${entry.name} || apt install -y ${entry.name}",
+                    uninstallCommand = "pkg uninstall -y ${entry.name} || apt remove -y ${entry.name}"
+                )
+            )
+        }
+        if (extras.isEmpty()) return enriched
+        extras.sortBy { it.displayName.lowercase() }
+        enriched.addAll(extras)
+        return enriched
+    }
+
+    private fun extractPkgTokens(pkg: TermuxExtensionPkg): List<String> {
+        if (pkg.id == "typescript") return listOf("typescript")
+        return pkg.pkgName
+            .split(' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "+" }
     }
 
     private data class SingleRepoFetch(
@@ -246,15 +387,26 @@ object TermuxRepoCatalogService {
     suspend fun loadSavedInternalCatalog(context: Context): TermuxRepoSyncResult? =
         withContext(Dispatchers.IO) {
             val arch = detectTermuxArch()
-            val installedDpkg = readInstalledDpkgPackages()
+            val installedEntries = readInstalledDpkgEntries()
+            val installedDpkg = installedEntries.mapTo(HashSet()) { it.name }
             inMemoryCatalog?.let { cached ->
-                return@withContext cached.copy(installedDpkgNames = installedDpkg)
+                val mergedPackages = mergeInstalledDpkgEntries(cached.packages, installedEntries)
+                return@withContext cached.copy(
+                    packages = mergedPackages,
+                    installedDpkgNames = installedDpkg,
+                    installedDpkgEntries = installedEntries
+                )
             }
             val saved = readInternalSnapshot(snapshotFile(context, arch), arch, installedDpkg)
             if (saved != null) {
-                inMemoryCatalog = saved
+                val mergedSaved = saved.copy(
+                    packages = mergeInstalledDpkgEntries(saved.packages, installedEntries),
+                    installedDpkgEntries = installedEntries
+                )
+                inMemoryCatalog = mergedSaved
+                return@withContext mergedSaved
             }
-            saved
+            null
         }
 
     /**
@@ -299,7 +451,8 @@ object TermuxRepoCatalogService {
         forceNetwork: Boolean
     ): TermuxRepoSyncResult = coroutineScope {
         val arch = detectTermuxArch()
-        val installedDpkg = readInstalledDpkgPackages()
+        val installedEntries = readInstalledDpkgEntries()
+        val installedDpkg = installedEntries.mapTo(HashSet()) { it.name }
         val aptListsDir = File(TermuxConstants.TERMUX_PREFIX_DIR, "var/lib/apt/lists")
         val catalogDir = internalCatalogDir(context)
 
@@ -315,7 +468,7 @@ object TermuxRepoCatalogService {
         val errors = fetches.mapNotNull { it.error }
 
         if (allRaw.isNotEmpty()) {
-            val merged = mergeWithCuratedCatalog(allRaw, installedDpkg)
+            val merged = mergeInstalledDpkgEntries(mergeWithCuratedCatalog(allRaw, installedDpkg), installedEntries)
             val syncedRepos = buildList {
                 if (mainPkgs.isNotEmpty()) add("main")
                 if (x11Pkgs.isNotEmpty()) add("x11")
@@ -325,6 +478,7 @@ object TermuxRepoCatalogService {
             val result = TermuxRepoSyncResult(
                 packages = merged,
                 installedDpkgNames = installedDpkg,
+                installedDpkgEntries = installedEntries,
                 arch = arch,
                 sourceLabel = sourceLabel,
                 totalRepoCount = allRaw.size,
@@ -340,18 +494,23 @@ object TermuxRepoCatalogService {
 
         // Fall back to previously saved internal snapshot if mirrors were unreachable
         readInternalSnapshot(snapshotFile(context, arch), arch, installedDpkg)?.let { saved ->
-            return@coroutineScope saved
+            return@coroutineScope saved.copy(
+                packages = mergeInstalledDpkgEntries(saved.packages, installedEntries),
+                installedDpkgEntries = installedEntries
+            )
         }
 
+        val offlineMerged = mergeInstalledDpkgEntries(TermuxRuntimeRegistry.catalog, installedEntries)
         TermuxRepoSyncResult(
-            packages = TermuxRuntimeRegistry.catalog,
+            packages = offlineMerged,
             installedDpkgNames = installedDpkg,
+            installedDpkgEntries = installedEntries,
             arch = arch,
             sourceLabel = "Built-in catalog (offline)",
-            totalRepoCount = TermuxRuntimeRegistry.catalog.size,
-            mainCount = TermuxRuntimeRegistry.catalog.count { it.repo == TermuxAptRepo.MAIN },
-            x11Count = TermuxRuntimeRegistry.catalog.count { it.repo == TermuxAptRepo.X11 },
-            turCount = TermuxRuntimeRegistry.catalog.count { it.repo == TermuxAptRepo.TUR },
+            totalRepoCount = offlineMerged.size,
+            mainCount = offlineMerged.count { it.repo == TermuxAptRepo.MAIN },
+            x11Count = offlineMerged.count { it.repo == TermuxAptRepo.X11 },
+            turCount = offlineMerged.count { it.repo == TermuxAptRepo.TUR },
             fromNetwork = false,
             errorMessage = errors.firstOrNull() ?: "Unable to reach APT package mirrors"
         )

@@ -79,7 +79,9 @@ object TermuxRuntimeRegistry {
             binaries = listOf("ts-node", "tsc"),
             installCommand = "(pkg install -y nodejs || apt install -y nodejs) && npm install -g typescript ts-node",
             uninstallCommand = "npm uninstall -g typescript ts-node",
-            runCommandBuilder = { file, _, _ -> "(command -v ts-node >/dev/null 2>&1 && ts-node $file) || (tsc $file && node \"\${$file%.ts}.js\")" }
+            runCommandBuilder = { file, _, _ ->
+                "if command -v ts-node >/dev/null 2>&1; then ts-node $file; else f=$file; tsc \"\$f\" && node \"\${f%.ts}.js\"; fi"
+            }
         ),
         TermuxExtensionPkg(
             id = "clang_c",
@@ -92,13 +94,7 @@ object TermuxRuntimeRegistry {
             installCommand = "pkg install -y clang || apt install -y clang",
             uninstallCommand = "pkg uninstall -y clang || apt remove -y clang",
             runCommandBuilder = { file, _, _ ->
-                "CC=\$(command -v clang || command -v gcc); FLAGS=''; " +
-                    "grep -qE '#\\s*include\\s*<gtk/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs gtk+-3.0 2>/dev/null || pkg-config --cflags --libs gtk4 2>/dev/null)\"; " +
-                    "grep -qE '#\\s*include\\s*<SDL2?/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs sdl2 2>/dev/null || echo -lSDL2)\"; " +
-                    "grep -qE '#\\s*include\\s*<X11/' $file && FLAGS=\"\$FLAGS -lX11\"; " +
-                    "grep -qE '#\\s*include\\s*<xcb/' $file && FLAGS=\"\$FLAGS -lxcb\"; " +
-                    "grep -qE '#\\s*include\\s*<math\\.h>' $file && FLAGS=\"\$FLAGS -lm\"; " +
-                    "\$CC $file \$FLAGS -o \"\$TMPDIR/ron_c_bin\" && \"\$TMPDIR/ron_c_bin\""
+                "if command -v clang >/dev/null 2>&1; then clang $file -o \"\$TMPDIR/ron_c_bin\"; else gcc $file -o \"\$TMPDIR/ron_c_bin\"; fi && \"\$TMPDIR/ron_c_bin\""
             }
         ),
         TermuxExtensionPkg(
@@ -112,13 +108,7 @@ object TermuxRuntimeRegistry {
             installCommand = "pkg install -y clang || apt install -y clang",
             uninstallCommand = "pkg uninstall -y clang || apt remove -y clang",
             runCommandBuilder = { file, _, _ ->
-                "CXX=\$(command -v clang++ || command -v g++); FLAGS=''; " +
-                    "grep -qE '#\\s*include\\s*<gtk/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs gtk+-3.0 2>/dev/null || pkg-config --cflags --libs gtk4 2>/dev/null)\"; " +
-                    "grep -qE '#\\s*include\\s*<SDL2?/' $file && FLAGS=\"\$FLAGS \$(pkg-config --cflags --libs sdl2 2>/dev/null || echo -lSDL2)\"; " +
-                    "grep -qE '#\\s*include\\s*<FL/' $file && FLAGS=\"\$FLAGS \$(fltk-config --cxxflags --ldflags 2>/dev/null || echo -lfltk)\"; " +
-                    "grep -qE '#\\s*include\\s*<X11/' $file && FLAGS=\"\$FLAGS -lX11\"; " +
-                    "grep -qE '#\\s*include\\s*<xcb/' $file && FLAGS=\"\$FLAGS -lxcb\"; " +
-                    "\$CXX -std=c++17 $file \$FLAGS -o \"\$TMPDIR/ron_cpp_bin\" && \"\$TMPDIR/ron_cpp_bin\""
+                "if command -v clang++ >/dev/null 2>&1; then clang++ -std=c++17 $file -o \"\$TMPDIR/ron_cpp_bin\"; else g++ -std=c++17 $file -o \"\$TMPDIR/ron_cpp_bin\"; fi && \"\$TMPDIR/ron_cpp_bin\""
             }
         ),
         TermuxExtensionPkg(
@@ -275,7 +265,7 @@ object TermuxRuntimeRegistry {
             binaries = listOf("Rscript", "R"),
             installCommand = "pkg install -y r-base || apt install -y r-base",
             uninstallCommand = "pkg uninstall -y r-base || apt remove -y r-base",
-            runCommandBuilder = { file, _, _ -> "Rscript $file" }
+            runCommandBuilder = { file, _, _ -> "if command -v Rscript >/dev/null 2>&1; then Rscript $file; else R --slave -f $file; fi" }
         ),
         TermuxExtensionPkg(
             id = "sqlite",
@@ -504,19 +494,39 @@ object TermuxRuntimeRegistry {
         packageForLanguage(language)?.runCommandBuilder != null
 
     /**
-     * Checks all candidate binary directories in RonIDE's Termux prefix and Android system PATH
-     * to determine whether a binary is installed and executable.
+     * Checks Termux prefix binary directories only (excludes Android `/system/bin` so system utilities
+     * like `tar`, `grep`, or `ping` are not falsely counted as installed Termux packages).
      */
-    fun searchBinDirs(appFilesDir: File): List<File> {
+    fun searchTermuxBinDirs(appFilesDir: File): List<File> {
         val termuxPrefixBin = com.termux.shared.termux.TermuxConstants.TERMUX_BIN_PREFIX_DIR
         val localPrefixBin = File(appFilesDir, "usr/bin")
         val termuxHomeBin = File(com.termux.shared.termux.TermuxConstants.TERMUX_HOME_DIR, ".local/bin")
         val localNpmBin = File(appFilesDir, "usr/local/bin")
+        return listOf(termuxPrefixBin, localPrefixBin, termuxHomeBin, localNpmBin).distinctBy { it.absolutePath }
+    }
+
+    /**
+     * Checks all candidate binary directories in RonIDE's Termux prefix and Android system PATH
+     * to determine whether a binary is installed and executable.
+     */
+    fun searchBinDirs(appFilesDir: File): List<File> {
         val systemPaths = (System.getenv("PATH") ?: "/system/bin:/system/xbin:/sbin:/vendor/bin")
             .split(':')
             .filter { it.isNotBlank() }
             .map { File(it) }
-        return listOf(termuxPrefixBin, localPrefixBin, termuxHomeBin, localNpmBin).distinctBy { it.absolutePath } + systemPaths
+        return searchTermuxBinDirs(appFilesDir) + systemPaths
+    }
+
+    private fun isInstalledByDpkg(pkg: TermuxExtensionPkg, installedDpkgNames: Set<String>): Boolean {
+        if (installedDpkgNames.isEmpty()) return false
+        if (pkg.id == "typescript") {
+            return "typescript" in installedDpkgNames
+        }
+        val tokens = pkg.pkgName
+            .split(' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "+" }
+        return tokens.any { it in installedDpkgNames }
     }
 
     fun isPackageInstalled(
@@ -524,11 +534,13 @@ object TermuxRuntimeRegistry {
         appFilesDir: File,
         installedDpkgNames: Set<String> = emptySet()
     ): Boolean {
-        val primaryPkg = pkg.pkgName.substringBefore(' ').trim()
-        if (primaryPkg.isNotEmpty() && primaryPkg in installedDpkgNames) {
+        if (isInstalledByDpkg(pkg, installedDpkgNames)) {
             return true
         }
-        val dirs = searchBinDirs(appFilesDir)
+        if (pkg.id.startsWith("apt_") || pkg.id.startsWith("dpkg_")) {
+            return false
+        }
+        val dirs = if (pkg.id == "shell_sh") searchBinDirs(appFilesDir) else searchTermuxBinDirs(appFilesDir)
         return pkg.binaries.any { bin ->
             dirs.any { dir ->
                 val f = File(dir, bin)
@@ -542,18 +554,26 @@ object TermuxRuntimeRegistry {
         packages: List<TermuxExtensionPkg> = catalog,
         installedDpkgNames: Set<String> = TermuxRepoCatalogService.readInstalledDpkgPackages()
     ): Set<String> {
-        val dirs = searchBinDirs(appFilesDir)
-        val existingBins = HashSet<String>(256)
-        dirs.forEach { dir ->
+        val termuxBins = HashSet<String>(256)
+        searchTermuxBinDirs(appFilesDir).forEach { dir ->
             if (dir.isDirectory) {
-                dir.list()?.forEach { existingBins.add(it) }
+                dir.list()?.forEach { termuxBins.add(it) }
+            }
+        }
+        val hasSystemShell by lazy {
+            searchBinDirs(appFilesDir).any { dir ->
+                val sh = File(dir, "sh")
+                sh.exists() && sh.isFile
             }
         }
         val installedIds = HashSet<String>(installedDpkgNames.size + 32)
         packages.forEach { pkg ->
-            val primaryPkg = pkg.pkgName.substringBefore(' ').trim()
-            val byDpkg = primaryPkg.isNotEmpty() && primaryPkg in installedDpkgNames
-            val byBin = pkg.binaries.any { it in existingBins }
+            val byDpkg = isInstalledByDpkg(pkg, installedDpkgNames)
+            val byBin = when {
+                pkg.id.startsWith("apt_") || pkg.id.startsWith("dpkg_") -> false
+                pkg.id == "shell_sh" -> pkg.binaries.any { it in termuxBins } || hasSystemShell
+                else -> pkg.binaries.any { it in termuxBins }
+            }
             if (byDpkg || byBin) {
                 installedIds.add(pkg.id)
             }
@@ -562,11 +582,49 @@ object TermuxRuntimeRegistry {
     }
 
     fun buildRunCommand(pkg: TermuxExtensionPkg, file: File): String? {
-        val builder = pkg.runCommandBuilder ?: return null
         val quotedPath = shellQuote(file.absolutePath)
         val quotedDir = shellQuote(file.parentFile?.absolutePath ?: ".")
         val baseNoExt = file.name.substringBeforeLast('.')
+
+        // For C / C++, append only the exact linker flags actually included by the source file
+        if (pkg.language == CodeLanguage.C || pkg.language == CodeLanguage.CPP) {
+            val extraFlags = detectNativeLinkerFlags(file, isCpp = pkg.language == CodeLanguage.CPP)
+            val flagSegment = if (extraFlags.isBlank()) "" else " $extraFlags"
+            return if (pkg.language == CodeLanguage.C) {
+                "if command -v clang >/dev/null 2>&1; then clang $quotedPath$flagSegment -o \"\$TMPDIR/ron_c_bin\"; else gcc $quotedPath$flagSegment -o \"\$TMPDIR/ron_c_bin\"; fi && \"\$TMPDIR/ron_c_bin\""
+            } else {
+                "if command -v clang++ >/dev/null 2>&1; then clang++ -std=c++17 $quotedPath$flagSegment -o \"\$TMPDIR/ron_cpp_bin\"; else g++ -std=c++17 $quotedPath$flagSegment -o \"\$TMPDIR/ron_cpp_bin\"; fi && \"\$TMPDIR/ron_cpp_bin\""
+            }
+        }
+
+        val builder = pkg.runCommandBuilder ?: return null
         return builder(quotedPath, quotedDir, baseNoExt)
+    }
+
+    private fun detectNativeLinkerFlags(file: File, isCpp: Boolean): String {
+        if (!file.exists() || !file.isFile) return ""
+        val source = runCatching { file.readText() }.getOrDefault("")
+        if (source.isBlank()) return ""
+        val flags = mutableListOf<String>()
+        if (Regex("""#\s*include\s*<gtk/""").containsMatchIn(source)) {
+            flags += "\$(pkg-config --cflags --libs gtk+-3.0 2>/dev/null || pkg-config --cflags --libs gtk4 2>/dev/null)"
+        }
+        if (Regex("""#\s*include\s*<SDL2?/""").containsMatchIn(source)) {
+            flags += "\$(pkg-config --cflags --libs sdl2 2>/dev/null || echo -lSDL2)"
+        }
+        if (isCpp && Regex("""#\s*include\s*<FL/""").containsMatchIn(source)) {
+            flags += "\$(fltk-config --cxxflags --ldflags 2>/dev/null || echo -lfltk)"
+        }
+        if (Regex("""#\s*include\s*<X11/""").containsMatchIn(source)) {
+            flags += "-lX11"
+        }
+        if (Regex("""#\s*include\s*<xcb/""").containsMatchIn(source)) {
+            flags += "-lxcb"
+        }
+        if (!isCpp && Regex("""#\s*include\s*<math\.h>""").containsMatchIn(source)) {
+            flags += "-lm"
+        }
+        return flags.joinToString(" ")
     }
 
     fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"

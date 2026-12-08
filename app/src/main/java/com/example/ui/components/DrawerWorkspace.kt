@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -76,6 +77,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.model.CodeLanguage
 import com.example.data.model.CodeSnippet
 import com.example.data.model.DrawerTab
@@ -499,20 +501,27 @@ private fun RailButton(
             modifier = Modifier.size(22.dp)
         )
         if (badgeCount > 0) {
+            val badgeText = if (badgeCount > 999) "999+" else badgeCount.toString()
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(palette.accent),
+                    .padding(top = 2.dp, end = 1.dp)
+                    .defaultMinSize(minWidth = 17.dp, minHeight = 16.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.accent)
+                    .padding(horizontal = 4.dp)
+                    .testTag("${tag}_badge"),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = badgeCount.coerceAtMost(9).toString(),
+                    text = badgeText,
                     style = MaterialTheme.typography.labelSmall,
+                    fontSize = 9.sp,
+                    lineHeight = 10.sp,
                     color = Color(0xFF062033),
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }

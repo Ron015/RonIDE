@@ -205,16 +205,25 @@ class TerminalController(
     }
 
     private suspend fun applyCatalogResult(result: com.example.data.terminal.TermuxRepoSyncResult) {
+        val entries = result.installedDpkgEntries.ifEmpty {
+            TermuxRepoCatalogService.readInstalledDpkgEntries()
+        }
+        val mergedPackages = TermuxRepoCatalogService.mergeInstalledDpkgEntries(result.packages, entries)
+        val installedDpkgNames = if (entries.isNotEmpty()) {
+            entries.mapTo(HashSet()) { it.name }
+        } else {
+            result.installedDpkgNames
+        }
         val detected = TermuxRuntimeRegistry.detectInstalledIds(
             appFilesDir = appContext.filesDir,
-            packages = result.packages,
-            installedDpkgNames = result.installedDpkgNames
+            packages = mergedPackages,
+            installedDpkgNames = installedDpkgNames
         )
         hasLoadedCatalogIntoState = true
         uiState.update { s ->
             s.copy(
                 terminal = s.terminal.copy(
-                    repoPackages = result.packages,
+                    repoPackages = mergedPackages,
                     isLoadingRepoCatalog = false,
                     repoSourceLabel = result.sourceLabel,
                     repoErrorMessage = result.errorMessage,
@@ -267,20 +276,24 @@ class TerminalController(
     fun refreshInstalledRuntimes() {
         scope.launch(Dispatchers.IO) {
             val currentPackages = uiState.value.terminal.repoPackages
-            val dpkgInstalled = TermuxRepoCatalogService.readInstalledDpkgPackages()
+            val dpkgEntries = TermuxRepoCatalogService.readInstalledDpkgEntries()
+            val dpkgInstalled = dpkgEntries.mapTo(HashSet()) { it.name }
+            val mergedPackages = TermuxRepoCatalogService.mergeInstalledDpkgEntries(currentPackages, dpkgEntries)
             val detected = TermuxRuntimeRegistry.detectInstalledIds(
                 appFilesDir = appContext.filesDir,
-                packages = currentPackages,
+                packages = mergedPackages,
                 installedDpkgNames = dpkgInstalled
             )
             val cur = uiState.value.terminal
             val nextInstalling = cur.installingPackageIds - detected
-            if (cur.installedPackageIds == detected && cur.installingPackageIds == nextInstalling) {
+            val packagesChanged = mergedPackages.size != cur.repoPackages.size
+            if (!packagesChanged && cur.installedPackageIds == detected && cur.installingPackageIds == nextInstalling) {
                 return@launch
             }
             uiState.update { s ->
                 s.copy(
                     terminal = s.terminal.copy(
+                        repoPackages = if (packagesChanged) mergedPackages else s.terminal.repoPackages,
                         installedPackageIds = detected,
                         installingPackageIds = s.terminal.installingPackageIds - detected
                     )
@@ -411,6 +424,12 @@ class TerminalController(
             val usesGui = withContext(Dispatchers.IO) {
                 GuiCodeDetector.usesGuiToolkit(targetFile, pkg.language)
             }
+            if (!usesGui) {
+                // Non-GUI scripts run directly with a clean, simple command (DISPLAY=:1 is already in session env).
+                sessionManager.runCommandInActiveSession(runCmd, projectDir)
+                return@launch
+            }
+
             val displayNum = RonVncServerController.state.value.activeDisplayNumber
                 .takeIf { it > 0 } ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
             val displayEnv = RonVncServerController.displayEnvFor(displayNum)
@@ -425,20 +444,25 @@ class TerminalController(
                 val started = withContext(Dispatchers.IO) {
                     RonVncServerController.ensureXvncStarted(displayNum, width, height)
                 }
-                val effectiveCmd = if (started) {
-                    "export DISPLAY='$displayEnv' && $runCmd"
+                val runWithDisplay = if (displayNum != RonVncServerController.DEFAULT_DISPLAY_NUMBER) {
+                    "(export DISPLAY='$displayEnv'; $runCmd)"
                 } else {
-                    "${RonVncServerController.buildEnsureXvncShellSnippet(displayNum, width, height)} && export DISPLAY='$displayEnv' && $runCmd"
+                    "{ $runCmd; }"
+                }
+                val effectiveCmd = when {
+                    !started ->
+                        "${RonVncServerController.buildEnsureXvncShellSnippet(displayNum, width, height)} && $runWithDisplay"
+                    displayNum != RonVncServerController.DEFAULT_DISPLAY_NUMBER ->
+                        runWithDisplay
+                    else -> runCmd
                 }
                 if (!started) {
-                    RonVncServerController.watchForServerAndConnect(displayNum, autoOpenOnConnect = usesGui)
+                    RonVncServerController.watchForServerAndConnect(displayNum, autoOpenOnConnect = true)
                 }
                 sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
-                if (usesGui) {
-                    RonVncServerController.markGuiStartedManually(displayNum, targetFile.name)
-                }
-            } else if (usesGui) {
-                // One-time automatic TigerVNC setup in Terminal, then launch Xvnc :1 + the GUI app and auto-open UI!
+                RonVncServerController.markGuiStartedManually(displayNum, targetFile.name)
+            } else {
+                // One-time automatic TigerVNC setup in Terminal, then start Xvnc :1 + launch the GUI app.
                 onToast("Installing TigerVNC display server once, then launching GUI...")
                 RonVncServerController.watchForServerAndConnect(
                     displayNumber = displayNum,
@@ -448,11 +472,8 @@ class TerminalController(
                 )
                 val fullGuiBootstrapCmd = "(${RonVncServerController.buildInstallTigerVncCommand()}) && " +
                     "${RonVncServerController.buildEnsureXvncShellSnippet(displayNum, width, height)} && " +
-                    "export DISPLAY='$displayEnv' && $runCmd"
+                    "{ $runCmd; }"
                 sessionManager.runCommandInActiveSession(fullGuiBootstrapCmd, projectDir)
-            } else {
-                val effectiveCmd = "export DISPLAY='$displayEnv' && $runCmd"
-                sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
             }
         }
     }

@@ -38,17 +38,61 @@ class X11TransportAndRegistryTest {
     fun multiLanguageGuiRunnersProduceValidCommands() {
         val pyPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.PYTHON)!!
         val pyCmd = TermuxRuntimeRegistry.buildRunCommand(pyPkg, File("/tmp/tk_app.py"))!!
-        assertTrue(pyCmd.contains("python3"))
-        assertTrue(pyCmd.contains("/tmp/tk_app.py"))
+        assertEquals(
+            "if command -v python3 >/dev/null 2>&1; then python3 '/tmp/tk_app.py'; else python '/tmp/tk_app.py'; fi",
+            pyCmd
+        )
+        assertTrue(!pyCmd.contains("DISPLAY"))
 
+        val shPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.SHELL)!!
+        val shCmd = TermuxRuntimeRegistry.buildRunCommand(shPkg, File("/tmp/m.sh"))!!
+        assertEquals(
+            "if command -v bash >/dev/null 2>&1; then bash '/tmp/m.sh'; else sh '/tmp/m.sh'; fi",
+            shCmd
+        )
+        assertTrue(!shCmd.contains("DISPLAY"))
+
+        val luaPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.LUA)!!
+        val luaCmd = TermuxRuntimeRegistry.buildRunCommand(luaPkg, File("/tmp/app.lua"))!!
+        assertEquals(
+            "if command -v lua54 >/dev/null 2>&1; then lua54 '/tmp/app.lua'; else lua '/tmp/app.lua'; fi",
+            luaCmd
+        )
+
+        val tsPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.TYPESCRIPT)!!
+        val tsCmd = TermuxRuntimeRegistry.buildRunCommand(tsPkg, File("/tmp/app.ts"))!!
+        assertTrue(tsCmd.startsWith("if command -v ts-node >/dev/null 2>&1; then ts-node '/tmp/app.ts'; else "))
+
+        val tmpGuiC = File.createTempFile("gui_test_", ".c").apply {
+            writeText("#include <X11/Xlib.h>\n#include <gtk/gtk.h>\n#include <SDL2/SDL.h>\nint main(){return 0;}")
+            deleteOnExit()
+        }
         val cPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.C)!!
-        val cCmd = TermuxRuntimeRegistry.buildRunCommand(cPkg, File("/tmp/gui.c"))!!
+        val cCmd = TermuxRuntimeRegistry.buildRunCommand(cPkg, tmpGuiC)!!
+        assertTrue(cCmd.startsWith("if command -v clang >/dev/null 2>&1; then clang "))
+        assertTrue(cCmd.contains("; else gcc "))
         assertTrue(cCmd.contains("-lX11"))
         assertTrue(cCmd.contains("gtk+-3.0"))
         assertTrue(cCmd.contains("sdl2"))
 
+        val tmpPlainC = File.createTempFile("plain_test_", ".c").apply {
+            writeText("#include <stdio.h>\nint main(){puts(\"hi\");return 0;}")
+            deleteOnExit()
+        }
+        val plainCCmd = TermuxRuntimeRegistry.buildRunCommand(cPkg, tmpPlainC)!!
+        assertTrue(plainCCmd.startsWith("if command -v clang >/dev/null 2>&1; then clang "))
+        assertTrue(!plainCCmd.contains("-lX11"))
+        assertTrue(!plainCCmd.contains("grep"))
+        assertTrue(!plainCCmd.contains("DISPLAY"))
+
+        val tmpGuiCpp = File.createTempFile("gui_test_", ".cpp").apply {
+            writeText("#include <X11/Xlib.h>\n#include <FL/Fl.H>\nint main(){return 0;}")
+            deleteOnExit()
+        }
         val cppPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.CPP)!!
-        val cppCmd = TermuxRuntimeRegistry.buildRunCommand(cppPkg, File("/tmp/gui.cpp"))!!
+        val cppCmd = TermuxRuntimeRegistry.buildRunCommand(cppPkg, tmpGuiCpp)!!
+        assertTrue(cppCmd.startsWith("if command -v clang++ >/dev/null 2>&1; then clang++ "))
+        assertTrue(cppCmd.contains("; else g++ "))
         assertTrue(cppCmd.contains("-lX11"))
         assertTrue(cppCmd.contains("fltk"))
 
@@ -64,5 +108,67 @@ class X11TransportAndRegistryTest {
         val rustPkg = TermuxRuntimeRegistry.packageForLanguage(CodeLanguage.RUST)!!
         val rustCmd = TermuxRuntimeRegistry.buildRunCommand(rustPkg, File("/tmp/main.rs"))!!
         assertTrue(rustCmd.contains("rustc"))
+    }
+
+    @Test
+    fun dpkgInstalledDetectionAndMergeAreAccurate() {
+        val statusFile = File.createTempFile("dpkg_status_", ".txt").apply {
+            writeText(
+                """
+                Package: python
+                Status: install ok installed
+                Installed-Size: 42000
+                Version: 3.12.7
+                Section: interpreters
+                Description: Python 3 programming language
+
+                Package: nodejs
+                Status: install ok installed
+                Installed-Size: 31000
+                Version: 22.9.0
+                Description: JavaScript runtime
+
+                Package: custom-local-tool
+                Status: install ok installed
+                Installed-Size: 512
+                Version: 1.4.2
+                Description: Custom user installed CLI tool
+
+                Package: removed-pkg
+                Status: deinstall ok config-files
+                Version: 0.9.0
+                Description: Should not be counted
+                """.trimIndent()
+            )
+            deleteOnExit()
+        }
+
+        val entries = com.example.data.terminal.TermuxRepoCatalogService.readInstalledDpkgEntries(statusFile)
+        assertEquals(3, entries.size)
+        assertTrue(entries.any { it.name == "custom-local-tool" && it.version == "1.4.2" && it.installedSizeKb == 512L })
+        assertTrue(entries.none { it.name == "removed-pkg" })
+
+        val merged = com.example.data.terminal.TermuxRepoCatalogService.mergeInstalledDpkgEntries(
+            TermuxRuntimeRegistry.catalog,
+            entries
+        )
+        assertTrue(merged.any { it.id == "dpkg_custom-local-tool" && it.pkgName == "custom-local-tool" })
+
+        val fakeAppFiles = File.createTempFile("app_files_", "_dir").apply {
+            delete()
+            mkdirs()
+            deleteOnExit()
+        }
+        val installedNames = entries.mapTo(HashSet()) { it.name }
+        val detected = TermuxRuntimeRegistry.detectInstalledIds(
+            appFilesDir = fakeAppFiles,
+            packages = merged,
+            installedDpkgNames = installedNames
+        )
+        assertTrue("python" in detected)
+        assertTrue("nodejs" in detected)
+        assertTrue("dpkg_custom-local-tool" in detected)
+        // Installing nodejs must not falsely mark TypeScript as installed
+        assertTrue("typescript" !in detected)
     }
 }

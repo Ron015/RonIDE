@@ -3,12 +3,14 @@ package com.example.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -75,10 +78,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+private enum class PackageSectionTab(val label: String) {
+    INSTALLED("Installed"),
+    LANGUAGES("Languages"),
+    EXTENSIONS("Extensions"),
+    LIBS("Libs")
+}
+
 /**
  * Live Termux APT Package Manager panel inside the RonIDE workspace drawer.
  * Automatically fetches official Termux repository packages (`Packages.gz`) and organizes them into
- * three tabs: Languages, Extensions, and Libs, with direct `pkg` / `apt` install & remove actions.
+ * four sections: Installed, Languages, Extensions, and Libs, with direct `pkg` / `apt` install & remove actions.
  */
 @Composable
 fun ExtensionsPanel(
@@ -100,7 +110,7 @@ fun ExtensionsPanel(
     val palette = LocalSyntaxPalette.current
     val pageStep = remember { DevicePerformanceProfile.extensionsPageSize }
     var searchQuery by remember { mutableStateOf("") }
-    var selectedTab by remember { mutableStateOf(TermuxCatalogTab.LANGUAGES) }
+    var selectedTab by remember { mutableStateOf(PackageSectionTab.LANGUAGES) }
     var selectedRepo by remember { mutableStateOf<TermuxAptRepo?>(null) } // null = All repos
     var installedOnly by remember { mutableStateOf(false) }
     var customPkgInput by remember { mutableStateOf("") }
@@ -115,14 +125,46 @@ fun ExtensionsPanel(
         packages.groupBy { it.tab }
     }
 
+    // All currently installed packages sorted with runnable languages & featured tools first
+    val installedPackages = remember(packages, installedIds) {
+        if (installedIds.isEmpty()) {
+            emptyList()
+        } else {
+            packages
+                .filter { it.id in installedIds }
+                .sortedWith(
+                    compareByDescending<TermuxExtensionPkg> { it.language != null }
+                        .thenByDescending { it.isFeatured }
+                        .thenBy { it.displayName.lowercase() }
+                )
+        }
+    }
+
+    val installedSummary = remember(installedPackages) {
+        var langs = 0
+        var exts = 0
+        var libs = 0
+        var totalSizeKb = 0L
+        for (pkg in installedPackages) {
+            when (pkg.tab) {
+                TermuxCatalogTab.LANGUAGES -> langs++
+                TermuxCatalogTab.EXTENSIONS -> exts++
+                TermuxCatalogTab.LIBS -> libs++
+            }
+            if (pkg.installedSizeKb > 0L) totalSizeKb += pkg.installedSizeKb
+        }
+        Triple(intArrayOf(langs, exts, libs), totalSizeKb, installedPackages.size)
+    }
+
     // Single O(N) pass to count packages per tab (respecting selected repo) and per repo
-    val counts = remember(packages, selectedRepo) {
+    val counts = remember(packages, selectedRepo, installedIds) {
         var langs = 0
         var exts = 0
         var libs = 0
         var mainCnt = 0
         var x11Cnt = 0
         var turCnt = 0
+        var installedInRepo = 0
         for (pkg in packages) {
             when (pkg.repo) {
                 TermuxAptRepo.MAIN -> mainCnt++
@@ -130,6 +172,7 @@ fun ExtensionsPanel(
                 TermuxAptRepo.TUR -> turCnt++
             }
             if (selectedRepo == null || pkg.repo == selectedRepo) {
+                if (pkg.id in installedIds) installedInRepo++
                 when (pkg.tab) {
                     TermuxCatalogTab.LANGUAGES -> langs++
                     TermuxCatalogTab.EXTENSIONS -> exts++
@@ -137,25 +180,31 @@ fun ExtensionsPanel(
                 }
             }
         }
-        intArrayOf(langs, exts, libs, mainCnt, x11Cnt, turCnt)
+        intArrayOf(langs, exts, libs, mainCnt, x11Cnt, turCnt, installedInRepo)
     }
 
     // Off-main-thread debounced filtering so searching 4,000+ APT packages never drops frames on low-end devices
     var filtered by remember { mutableStateOf<List<TermuxExtensionPkg>>(emptyList()) }
-    LaunchedEffect(packagesByTab, selectedTab, selectedRepo, installedOnly, searchQuery, installedIds) {
+    LaunchedEffect(packagesByTab, installedPackages, selectedTab, selectedRepo, installedOnly, searchQuery, installedIds) {
         val query = searchQuery.trim()
         if (query.isNotEmpty()) {
             delay(140)
         }
-        val bucket = packagesByTab[selectedTab].orEmpty()
+        val bucket = when (selectedTab) {
+            PackageSectionTab.INSTALLED -> installedPackages
+            PackageSectionTab.LANGUAGES -> packagesByTab[TermuxCatalogTab.LANGUAGES].orEmpty()
+            PackageSectionTab.EXTENSIONS -> packagesByTab[TermuxCatalogTab.EXTENSIONS].orEmpty()
+            PackageSectionTab.LIBS -> packagesByTab[TermuxCatalogTab.LIBS].orEmpty()
+        }
+        val enforceInstalledOnly = selectedTab != PackageSectionTab.INSTALLED && installedOnly
         filtered = withContext(Dispatchers.Default) {
-            if (selectedRepo == null && !installedOnly && query.isEmpty()) {
+            if (selectedRepo == null && !enforceInstalledOnly && query.isEmpty()) {
                 bucket
             } else {
                 val out = ArrayList<TermuxExtensionPkg>(bucket.size.coerceAtMost(256))
                 for (pkg in bucket) {
                     if (selectedRepo != null && pkg.repo != selectedRepo) continue
-                    if (installedOnly && pkg.id !in installedIds) continue
+                    if (enforceInstalledOnly && pkg.id !in installedIds) continue
                     if (query.isNotEmpty() &&
                         !pkg.displayName.contains(query, ignoreCase = true) &&
                         !pkg.pkgName.contains(query, ignoreCase = true) &&
@@ -196,11 +245,14 @@ fun ExtensionsPanel(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "${packages.size} pkgs • ${installedIds.size} installed",
+                    text = "${packages.size} pkgs • ${installedPackages.size} installed",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.accent,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { selectedTab = PackageSectionTab.INSTALLED }
                 )
                 Text(
                     text = repoSourceLabel,
@@ -241,7 +293,7 @@ fun ExtensionsPanel(
 
         Spacer(Modifier.height(6.dp))
 
-        // 3-Tab Segmented Bar: Languages | Extensions | Libs
+        // 4-Section Segmented Bar: Installed | Languages | Extensions | Libs
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -249,32 +301,41 @@ fun ExtensionsPanel(
                 .clip(RoundedCornerShape(10.dp))
                 .background(palette.gutterBg)
                 .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
+                .horizontalScroll(rememberScrollState())
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             CatalogSegmentTab(
-                tab = TermuxCatalogTab.LANGUAGES,
+                tab = PackageSectionTab.INSTALLED,
+                icon = Icons.Rounded.CheckCircle,
+                count = counts[6],
+                selected = selectedTab == PackageSectionTab.INSTALLED,
+                accentColor = palette.runGreen,
+                onClick = { selectedTab = PackageSectionTab.INSTALLED }
+            )
+            CatalogSegmentTab(
+                tab = PackageSectionTab.LANGUAGES,
                 icon = Icons.Rounded.Code,
                 count = counts[0],
-                selected = selectedTab == TermuxCatalogTab.LANGUAGES,
-                onClick = { selectedTab = TermuxCatalogTab.LANGUAGES },
-                modifier = Modifier.weight(1f)
+                selected = selectedTab == PackageSectionTab.LANGUAGES,
+                accentColor = palette.accent,
+                onClick = { selectedTab = PackageSectionTab.LANGUAGES }
             )
             CatalogSegmentTab(
-                tab = TermuxCatalogTab.EXTENSIONS,
+                tab = PackageSectionTab.EXTENSIONS,
                 icon = Icons.Rounded.Extension,
                 count = counts[1],
-                selected = selectedTab == TermuxCatalogTab.EXTENSIONS,
-                onClick = { selectedTab = TermuxCatalogTab.EXTENSIONS },
-                modifier = Modifier.weight(1f)
+                selected = selectedTab == PackageSectionTab.EXTENSIONS,
+                accentColor = palette.accent,
+                onClick = { selectedTab = PackageSectionTab.EXTENSIONS }
             )
             CatalogSegmentTab(
-                tab = TermuxCatalogTab.LIBS,
+                tab = PackageSectionTab.LIBS,
                 icon = Icons.Rounded.Memory,
                 count = counts[2],
-                selected = selectedTab == TermuxCatalogTab.LIBS,
-                onClick = { selectedTab = TermuxCatalogTab.LIBS },
-                modifier = Modifier.weight(1f)
+                selected = selectedTab == PackageSectionTab.LIBS,
+                accentColor = palette.accent,
+                onClick = { selectedTab = PackageSectionTab.LIBS }
             )
         }
 
@@ -323,7 +384,7 @@ fun ExtensionsPanel(
 
         Spacer(Modifier.height(7.dp))
 
-        // Search Box + Installed Filter Toggle
+        // Search Box + Installed Filter Toggle (hidden when already in Installed section)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -336,31 +397,34 @@ fun ExtensionsPanel(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 placeholder = when (selectedTab) {
-                    TermuxCatalogTab.LANGUAGES -> "Search python, rust, go, clang..."
-                    TermuxCatalogTab.EXTENSIONS -> "Search git, neovim, tmux, ffmpeg..."
-                    TermuxCatalogTab.LIBS -> "Search openssl, libcurl, python-..."
+                    PackageSectionTab.INSTALLED -> "Search ${installedPackages.size} installed packages..."
+                    PackageSectionTab.LANGUAGES -> "Search python, rust, go, clang..."
+                    PackageSectionTab.EXTENSIONS -> "Search git, neovim, tmux, ffmpeg..."
+                    PackageSectionTab.LIBS -> "Search openssl, libcurl, python-..."
                 },
                 modifier = Modifier.weight(1f).testTag("ext_search_input")
             )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (installedOnly) palette.runGreen.copy(alpha = 0.22f) else palette.surfaceElevated)
-                    .border(
-                        1.dp,
-                        if (installedOnly) palette.runGreen else palette.borderSubtle,
-                        RoundedCornerShape(8.dp)
+            if (selectedTab != PackageSectionTab.INSTALLED) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (installedOnly) palette.runGreen.copy(alpha = 0.22f) else palette.surfaceElevated)
+                        .border(
+                            1.dp,
+                            if (installedOnly) palette.runGreen else palette.borderSubtle,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { installedOnly = !installedOnly }
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("ext_filter_installed")
+                ) {
+                    Text(
+                        text = "Inst",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (installedOnly) palette.runGreen else palette.gutterText,
+                        fontWeight = FontWeight.Bold
                     )
-                    .clickable { installedOnly = !installedOnly }
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                    .testTag("ext_filter_installed")
-            ) {
-                Text(
-                    text = "Inst",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (installedOnly) palette.runGreen else palette.gutterText,
-                    fontWeight = FontWeight.Bold
-                )
+                }
             }
         }
 
@@ -466,6 +530,49 @@ fun ExtensionsPanel(
                 }
             }
 
+            if (selectedTab == PackageSectionTab.INSTALLED && installedPackages.isNotEmpty()) {
+                item(key = "installed_summary_header") {
+                    val (breakdown, totalKb, totalInstalled) = installedSummary
+                    val totalSizeLabel = TermuxRepoCatalogService.formatSizeKb(totalKb)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.runGreen.copy(alpha = 0.12f))
+                            .border(1.dp, palette.runGreen.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = "Installed packages summary",
+                            tint = palette.runGreen,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "$totalInstalled Installed Packages" +
+                                    if (totalSizeLabel.isNotEmpty()) " • $totalSizeLabel" else "",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${breakdown[0]} Languages • ${breakdown[1]} Extensions • ${breakdown[2]} Libs",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.runGreen,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
             if (displayed.isEmpty()) {
                 item(key = "empty_state") {
                     Column(
@@ -477,21 +584,26 @@ fun ExtensionsPanel(
                     ) {
                         Icon(
                             imageVector = when (selectedTab) {
-                                TermuxCatalogTab.LANGUAGES -> Icons.Rounded.Code
-                                TermuxCatalogTab.EXTENSIONS -> Icons.Rounded.Extension
-                                TermuxCatalogTab.LIBS -> Icons.Rounded.Memory
+                                PackageSectionTab.INSTALLED -> Icons.Rounded.CheckCircle
+                                PackageSectionTab.LANGUAGES -> Icons.Rounded.Code
+                                PackageSectionTab.EXTENSIONS -> Icons.Rounded.Extension
+                                PackageSectionTab.LIBS -> Icons.Rounded.Memory
                             },
                             contentDescription = null,
                             tint = palette.gutterText,
                             modifier = Modifier.size(28.dp)
                         )
                         Text(
-                            text = if (isLoadingRepo) {
-                                "Fetching live APT packages..."
-                            } else if (installedOnly) {
-                                "No installed ${selectedTab.label.lowercase()} yet"
-                            } else {
-                                "No matching packages in ${selectedTab.label}"
+                            text = when {
+                                isLoadingRepo -> "Fetching live APT packages..."
+                                selectedTab == PackageSectionTab.INSTALLED && searchQuery.isNotBlank() ->
+                                    "No installed packages match \"$searchQuery\""
+                                selectedTab == PackageSectionTab.INSTALLED ->
+                                    "No installed packages detected yet"
+                                installedOnly ->
+                                    "No installed ${selectedTab.label.lowercase()} yet"
+                                else ->
+                                    "No matching packages in ${selectedTab.label}"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.gutterText
@@ -539,25 +651,27 @@ fun ExtensionsPanel(
 
 @Composable
 private fun CatalogSegmentTab(
-    tab: TermuxCatalogTab,
+    tab: PackageSectionTab,
     icon: ImageVector,
     count: Int,
     selected: Boolean,
+    accentColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalSyntaxPalette.current
     Column(
         modifier = modifier
+            .defaultMinSize(minWidth = 66.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) palette.accent.copy(alpha = 0.22f) else Color.Transparent)
+            .background(if (selected) accentColor.copy(alpha = 0.22f) else Color.Transparent)
             .border(
                 width = 1.dp,
-                color = if (selected) palette.accent else Color.Transparent,
+                color = if (selected) accentColor else Color.Transparent,
                 shape = RoundedCornerShape(8.dp)
             )
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp, horizontal = 4.dp)
+            .padding(vertical = 6.dp, horizontal = 8.dp)
             .testTag("ext_tab_${tab.name.lowercase()}"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -569,24 +683,24 @@ private fun CatalogSegmentTab(
             Icon(
                 imageVector = icon,
                 contentDescription = tab.label,
-                tint = if (selected) palette.accent else palette.gutterText,
+                tint = if (selected) accentColor else palette.gutterText,
                 modifier = Modifier.size(13.dp)
             )
             Text(
                 text = tab.label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (selected) palette.accent else palette.textPrimary,
+                color = if (selected) accentColor else palette.textPrimary,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 fontSize = 11.sp,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                softWrap = false
             )
         }
         Text(
             text = count.toString(),
             fontFamily = FontFamily.Monospace,
             fontSize = 10.sp,
-            color = if (selected) palette.accent else palette.gutterText
+            color = if (selected) accentColor else palette.gutterText
         )
     }
 }
