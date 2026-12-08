@@ -104,17 +104,14 @@ class TermuxSessionManager(
 
         override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
             if (text.isNullOrEmpty()) return
-            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val ctx = activeTerminalViewRef?.get()?.context ?: appContext
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("RonIDE Terminal", text))
             onToast("Copied to clipboard")
         }
 
         override fun onPasteTextFromClipboard(session: TerminalSession?) {
-            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString()
-            if (!clipText.isNullOrEmpty()) {
-                (session ?: getActiveSession())?.emulator?.paste(clipText)
-            }
+            pasteIntoSessionInternal(session ?: getActiveSession(), activeTerminalViewRef?.get()?.context)
         }
 
         override fun onBell(session: TerminalSession) = Unit
@@ -215,9 +212,15 @@ class TermuxSessionManager(
 
         ensureX11CliHelper(prefixDir)
         TermuxAptSpeedOptimizer.ensureOptimizedAptConfig(appContext)
-        val x11Mgr = com.termux.x11.TermuxX11Manager.getInstance()
-        x11Mgr.configureTmpDir(File(prefixDir, "tmp").absolutePath)
-        x11Mgr.ensurePreSetupReadyAsync()
+        if (RonVncServerController.isTigerVncInstalled()) {
+            Thread {
+                RonVncServerController.ensureXvncStarted(
+                    displayNumber = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+                    width = DevicePerformanceProfile.x11DefaultWidth,
+                    height = DevicePerformanceProfile.x11DefaultHeight
+                )
+            }.start()
+        }
 
         val envMap = buildEnvMap(safeDir, prefixBin)
         val launch = resolveOfficialShellLaunch(prefixBin)
@@ -267,11 +270,11 @@ class TermuxSessionManager(
         }
         envMap["PS1"] = "RonIDE$ "
 
-        // Environment variables required by the embedded Termux:X11 display server across all languages/toolkits
-        val x11Mgr = com.termux.x11.TermuxX11Manager.getInstance()
-        x11Mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
+        // Environment variables for real Termux Xvnc (:1) GUI display across all languages/toolkits
+        val activeDisp = RonVncServerController.state.value.activeDisplayNumber
+            .takeIf { it > 0 } ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
         envMap.remove("WAYLAND_DISPLAY")
-        envMap["DISPLAY"] = x11Mgr.preferredDisplayEnv
+        envMap["DISPLAY"] = RonVncServerController.displayEnvFor(activeDisp)
         envMap["XDG_SESSION_TYPE"] = "x11"
         envMap["GDK_BACKEND"] = "x11"
         envMap["QT_QPA_PLATFORM"] = "xcb"
@@ -337,7 +340,6 @@ class TermuxSessionManager(
     }
 
     fun runCommandInActiveSession(command: String, fallbackWorkingDir: File) {
-        com.termux.x11.TermuxX11Manager.getInstance().ensurePreSetupReadyAsync()
         val session = ensureDefaultSession(fallbackWorkingDir)
         val line = if (command.endsWith("\n")) command else "$command\n"
         if (session.pid > 0 && session.isRunning) {
@@ -404,24 +406,108 @@ class TermuxSessionManager(
     }
 
     fun copyActiveTranscript() {
-        val session = getActiveSession() ?: return
-        val text = session.emulator?.screen?.transcriptText?.trim().orEmpty()
+        val text = getActiveTranscriptText()
         if (text.isBlank()) {
             onToast("Terminal buffer is empty")
             return
         }
-        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val ctx = activeTerminalViewRef?.get()?.context ?: appContext
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("Termux Output", text))
         onToast("Copied terminal output")
     }
 
-    fun pasteIntoActiveSession() {
+    fun getActiveTranscriptText(): String {
+        val session = getActiveSession() ?: return ""
+        return session.emulator?.screen?.transcriptText?.trim().orEmpty()
+    }
+
+    fun extractUrlsFromActiveTranscript(): List<String> {
+        val text = getActiveTranscriptText()
+        if (text.isBlank()) return emptyList()
+        val regex = Regex("""https?://[^\s<>'"`\]\[(){},;]+""", RegexOption.IGNORE_CASE)
+        return regex.findAll(text)
+            .map { it.value.trimEnd('.', ',', ':', ';', ')', ']') }
+            .distinct()
+            .toList()
+            .reversed()
+    }
+
+    fun resetActiveSession() {
         val session = getActiveSession() ?: return
-        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString()
+        runCatching { session.reset() }
+        activeTerminalViewRef?.get()?.onScreenUpdated()
+        onToast("Terminal reset")
+    }
+
+    fun pasteIntoActiveSession(preferredContext: Context? = null) {
+        pasteIntoSessionInternal(getActiveSession(), preferredContext ?: activeTerminalViewRef?.get()?.context)
+    }
+
+    private fun pasteIntoSessionInternal(
+        session: TerminalSession?,
+        preferredContext: Context?,
+        allowFocusRetry: Boolean = true
+    ) {
+        val target = session ?: getActiveSession() ?: return
+        val text = readClipboardText(preferredContext)
         if (!text.isNullOrEmpty()) {
-            session.emulator?.paste(text)
+            val emu = target.emulator
+            if (emu != null) {
+                emu.paste(text)
+            } else {
+                val sanitized = text
+                    .replace(Regex("(\u001B|[\u0080-\u009F])"), "")
+                    .replace("\r\n", "\r")
+                    .replace("\n", "\r")
+                target.write(sanitized)
+            }
+            activeTerminalViewRef?.get()?.onScreenUpdated()
+            return
         }
+        // On Android 10+ / Samsung OneUI, dismissing the floating ActionMode temporarily shifts
+        // window focus so getPrimaryClip() can return null for ~20-40ms. Retry once after focus settles.
+        if (allowFocusRetry) {
+            mainHandler.postDelayed({
+                val retryCtx = activeTerminalViewRef?.get()?.context ?: preferredContext
+                val retryText = readClipboardText(retryCtx)
+                if (!retryText.isNullOrEmpty()) {
+                    val emu = target.emulator
+                    if (emu != null) {
+                        emu.paste(retryText)
+                    } else {
+                        val sanitized = retryText
+                            .replace(Regex("(\u001B|[\u0080-\u009F])"), "")
+                            .replace("\r\n", "\r")
+                            .replace("\n", "\r")
+                        target.write(sanitized)
+                    }
+                    activeTerminalViewRef?.get()?.onScreenUpdated()
+                } else {
+                    onToast("Clipboard is empty")
+                }
+            }, 60L)
+        } else {
+            onToast("Clipboard is empty")
+        }
+    }
+
+    private fun readClipboardText(preferredContext: Context?): String? {
+        val contexts = listOfNotNull(preferredContext, activeTerminalViewRef?.get()?.context, appContext)
+            .distinct()
+        for (ctx in contexts) {
+            val text = runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@runCatching null
+                val clip = cm.primaryClip ?: return@runCatching null
+                if (clip.itemCount <= 0) return@runCatching null
+                val item = clip.getItemAt(0) ?: return@runCatching null
+                item.coerceToText(ctx)?.toString()?.takeIf { it.isNotEmpty() }
+                    ?: item.text?.toString()?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            if (!text.isNullOrEmpty()) return text
+        }
+        return null
     }
 
     fun applyThemeColors(bgArgb: Int, fgArgb: Int, cursorArgb: Int) {
@@ -476,7 +562,7 @@ class TermuxSessionManager(
     }
 
     /**
-     * Ensures the lightweight `$PREFIX/bin/termux-x11` helper CLI exists for the embedded X11 display.
+     * Ensures the lightweight `$PREFIX/bin/termux-x11` helper CLI starts/manages real `Xvnc`.
      */
     fun ensureX11CliHelper(prefixDir: File) {
         if (!prefixDir.exists()) return
@@ -485,38 +571,41 @@ class TermuxSessionManager(
             val x11Bin = File(binDir, "termux-x11")
             val x11Script = """
                 |#!${prefixDir.absolutePath}/bin/bash
-                |DISP="0"
-                |CMD="SHOW"
-                |EXTRA=""
+                |DISP="1"
+                |GEOM="1280x720"
+                |STOP="0"
                 |XSTARTUP=""
                 |while [ "${'$'}#" -gt 0 ]; do
                 |  case "${'$'}1" in
                 |    :[0-9]*) DISP="${'$'}{1#:}" ;;
-                |    --list|-l) CMD="LIST" ;;
-                |    --stop) CMD="STOP" ;;
-                |    --start|--background) CMD="START" ;;
-                |    --show) CMD="SHOW" ;;
-                |    --resize) shift; EXTRA="${'$'}{1/x/ }"; CMD="RESIZE" ;;
+                |    --stop) STOP="1" ;;
+                |    --resize|-geometry) shift; GEOM="${'$'}1" ;;
                 |    -xstartup) shift; XSTARTUP="${'$'}1" ;;
                 |  esac
                 |  shift
                 |done
-                |if [ "${'$'}CMD" = "LIST" ]; then
-                |  REQ="LIST"
-                |elif [ -n "${'$'}EXTRA" ]; then
-                |  REQ="${'$'}CMD ${'$'}DISP ${'$'}EXTRA"
-                |else
-                |  REQ="${'$'}CMD ${'$'}DISP"
+                |PORT=${'$'}((5900 + DISP))
+                |if [ "${'$'}STOP" = "1" ]; then
+                |  pkill -f "Xvnc :${'$'}DISP" 2>/dev/null || true
+                |  rm -f "${'$'}PREFIX/tmp/.X${'$'}DISP-lock" "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP"
+                |  echo "Stopped display :${'$'}DISP"
+                |  exit 0
                 |fi
-                |if exec 3<>/dev/tcp/127.0.0.1/6099 2>/dev/null; then
-                |  printf '%s\n' "${'$'}REQ" >&3
-                |  IFS= read -r RESP <&3
-                |  exec 3>&- 3<&-
-                |  echo "${'$'}RESP"
-                |else
-                |  echo "termux-x11: DISPLAY=:${'$'}DISP"
+                |if ! command -v Xvnc >/dev/null 2>&1; then
+                |  echo "Installing TigerVNC (Xvnc)..."
+                |  apt update && apt install -y x11-repo && apt update && apt install -y tigervnc
+                |fi
+                |if ! [ -S "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP" ]; then
+                |  rm -f "${'$'}PREFIX/tmp/.X${'$'}DISP-lock" "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP"
+                |  mkdir -p "${'$'}PREFIX/tmp/.X11-unix"
+                |  Xvnc :${'$'}DISP -geometry "${'$'}GEOM" -depth 24 -SecurityTypes None -localhost -rfbport "${'$'}PORT" -AlwaysShared -AcceptSetDesktopSize -dpi 96 >/dev/null 2>&1 &
+                |  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                |    [ -S "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP" ] && break
+                |    sleep 0.2
+                |  done
                 |fi
                 |export DISPLAY=":${'$'}DISP"
+                |echo "RonIDE GUI Display ready: DISPLAY=:${'$'}DISP (VNC port ${'$'}PORT)"
                 |if [ -n "${'$'}XSTARTUP" ]; then
                 |  eval "${'$'}XSTARTUP"
                 |fi

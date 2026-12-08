@@ -12,18 +12,16 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.R
 import com.example.ui.TermuxX11DisplayActivity
-import com.termux.shared.termux.TermuxConstants
-import com.termux.x11.TermuxX11Manager
-import com.termux.x11.X11ProtocolTypes
-import java.io.File
+import com.example.util.DevicePerformanceProfile
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Process-wide coordinator bridging [TermuxX11Manager] with:
- * 1. Auto-opening the dedicated [TermuxX11DisplayActivity] window whenever any GUI app
- *    (Python Tkinter/Pygame/Qt, C/C++ X11/GTK/SDL2, Java Swing, Go, Rust, Ruby, etc.) maps a window.
+ * Process-wide coordinator bridging [RonVncServerController] (real Termux `Xvnc` + built-in RFB viewer)
+ * with:
+ * 1. Auto-opening the dedicated [TermuxX11DisplayActivity] window whenever any GUI app in any language
+ *    (Python Tkinter/Pygame/Qt/Matplotlib, C/C++ X11/GTK/SDL2, Java Swing, Go, Rust, Ruby, etc.) renders UI.
  * 2. Showing a clickable GUI notification with "Open Window" and "Close GUI" actions so the user
- *    can switch between Editor/Terminal and the running GUI window at any time.
+ *    can switch seamlessly between Editor/Terminal and the live GUI display at any time.
  */
 object RonX11DisplayCoordinator {
 
@@ -44,61 +42,38 @@ object RonX11DisplayCoordinator {
     private var guiCommandRunner: ((displayNumber: Int, command: String) -> Unit)? = null
 
     @Volatile
+    private var installTigerVncRunner: (() -> Unit)? = null
+
+    @Volatile
     private var lastAutoLaunchAtMs: Long = 0L
-
-    private val hostListener = object : TermuxX11Manager.HostListener {
-        override fun onDisplaysUpdated(
-            displays: List<X11ProtocolTypes.DisplaySnapshot>,
-            activeDisplayNumber: Int
-        ) {
-            val ctx = appContext ?: return
-            val activeWithGui = displays.firstOrNull { it.displayNumber == activeDisplayNumber && it.mappedWindows > 0 }
-                ?: displays.firstOrNull { it.mappedWindows > 0 }
-
-            if (activeWithGui != null) {
-                showOrUpdateGuiNotification(ctx, activeWithGui)
-            } else {
-                cancelGuiNotification(ctx)
-            }
-        }
-
-        override fun onGuiDisplayNeeded(displayNumber: Int) {
-            val ctx = appContext ?: return
-            val mgr = TermuxX11Manager.getInstance()
-            val snap = mgr.getDisplay(displayNumber)?.snapshot()
-            if (snap != null) {
-                showOrUpdateGuiNotification(ctx, snap)
-            }
-            mainHandler.post {
-                val now = System.currentTimeMillis()
-                // Avoid duplicate rapid activity launches when a toolkit maps multiple top-level widgets
-                if (!TermuxX11DisplayActivity.isForeground ||
-                    TermuxX11DisplayActivity.currentDisplayNumber != displayNumber
-                ) {
-                    if (now - lastAutoLaunchAtMs > 250L) {
-                        lastAutoLaunchAtMs = now
-                        openDisplayActivity(ctx, displayNumber)
-                    }
-                }
-            }
-        }
-    }
 
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
-        val mgr = TermuxX11Manager.getInstance()
-        val tmpDir = File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath
-        mgr.configureTmpDir(tmpDir)
         if (initialized.compareAndSet(false, true)) {
             createNotificationChannel(ctx)
-            mgr.addHostListener(hostListener)
+            RonVncServerController.setGuiContentCallback { displayNumber, desktopName, autoOpen ->
+                notifyGuiActive(displayNumber, desktopName, autoOpen)
+            }
         }
-        mgr.ensurePreSetupReadyAsync()
+        // Pre-warm Xvnc :1 silently in background if tigervnc is already installed
+        Thread {
+            if (RonVncServerController.refreshInstallStatus()) {
+                RonVncServerController.ensureXvncStarted(
+                    displayNumber = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+                    width = DevicePerformanceProfile.x11DefaultWidth,
+                    height = DevicePerformanceProfile.x11DefaultHeight
+                )
+            }
+        }.start()
     }
 
     fun setGuiCommandRunner(runner: ((displayNumber: Int, command: String) -> Unit)?) {
         guiCommandRunner = runner
+    }
+
+    fun setInstallTigerVncRunner(runner: (() -> Unit)?) {
+        installTigerVncRunner = runner
     }
 
     fun dispatchGuiCommand(displayNumber: Int, command: String): Boolean {
@@ -107,13 +82,44 @@ object RonX11DisplayCoordinator {
         return true
     }
 
-    fun openDisplayActivity(context: Context, displayNumber: Int) {
+    fun triggerInstallTigerVnc(): Boolean {
+        val runner = installTigerVncRunner ?: return false
+        runner()
+        return true
+    }
+
+    fun notifyGuiActive(
+        displayNumber: Int = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+        label: String = "",
+        autoOpen: Boolean = true
+    ) {
+        val ctx = appContext ?: return
+        showOrUpdateGuiNotification(ctx, displayNumber, label)
+        if (autoOpen) {
+            mainHandler.post {
+                val now = System.currentTimeMillis()
+                if (!TermuxX11DisplayActivity.isForeground ||
+                    TermuxX11DisplayActivity.currentDisplayNumber != displayNumber
+                ) {
+                    if (now - lastAutoLaunchAtMs > 500L) {
+                        lastAutoLaunchAtMs = now
+                        openDisplayActivity(ctx, displayNumber)
+                    }
+                }
+            }
+        }
+    }
+
+    fun openDisplayActivity(
+        context: Context,
+        displayNumber: Int = RonVncServerController.DEFAULT_DISPLAY_NUMBER
+    ) {
         val appCtx = context.applicationContext
         val intent = createDisplayActivityIntent(appCtx, displayNumber)
         runCatching {
             appCtx.startActivity(intent)
         }.onFailure { err ->
-            Log.w(TAG, "Unable to auto-open TermuxX11DisplayActivity: ${err.message}")
+            Log.w(TAG, "Unable to open TermuxX11DisplayActivity: ${err.message}")
         }
     }
 
@@ -124,11 +130,15 @@ object RonX11DisplayCoordinator {
         }
     }
 
-    fun showOrUpdateGuiNotification(context: Context, snapshot: X11ProtocolTypes.DisplaySnapshot) {
+    fun showOrUpdateGuiNotification(
+        context: Context,
+        displayNumber: Int,
+        windowTitle: String = ""
+    ) {
         createNotificationChannel(context)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
-        val openIntent = createDisplayActivityIntent(context, snapshot.displayNumber)
+        val openIntent = createDisplayActivityIntent(context, displayNumber)
         val openPendingIntent = PendingIntent.getActivity(
             context,
             REQ_OPEN_X11_ACTIVITY,
@@ -138,7 +148,7 @@ object RonX11DisplayCoordinator {
 
         val closeIntent = Intent(context, RonTerminalForegroundService::class.java).apply {
             action = RonTerminalForegroundService.ACTION_CLOSE_X11_GUI
-            putExtra(TermuxX11DisplayActivity.EXTRA_DISPLAY_NUMBER, snapshot.displayNumber)
+            putExtra(TermuxX11DisplayActivity.EXTRA_DISPLAY_NUMBER, displayNumber)
         }
         val closePendingIntent = PendingIntent.getService(
             context,
@@ -147,16 +157,16 @@ object RonX11DisplayCoordinator {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val windowTitle = snapshot.activeWindowTitle.takeIf { !it.isNullOrBlank() }
-        val title = if (windowTitle != null) {
-            context.getString(R.string.x11_notification_title_named, windowTitle, snapshot.displayNumber)
+        val cleanTitle = windowTitle.trim().takeIf { it.isNotEmpty() && !it.startsWith("Display :") }
+        val title = if (cleanTitle != null) {
+            context.getString(R.string.x11_notification_title_named, cleanTitle, displayNumber)
         } else {
-            context.getString(R.string.x11_notification_title_default, snapshot.displayNumber)
+            context.getString(R.string.x11_notification_title_default, displayNumber)
         }
         val body = context.getString(
             R.string.x11_notification_body,
-            snapshot.mappedWindows,
-            snapshot.envValue
+            1,
+            RonVncServerController.displayEnvFor(displayNumber)
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID_X11_GUI)
@@ -185,7 +195,7 @@ object RonX11DisplayCoordinator {
         runCatching {
             nm.notify(NOTIFICATION_ID_X11_GUI, notification)
         }.onFailure { err ->
-            Log.w(TAG, "Unable to show X11 GUI notification: ${err.message}")
+            Log.w(TAG, "Unable to show GUI notification: ${err.message}")
         }
     }
 

@@ -1245,12 +1245,17 @@ private fun ActiveOverlayScreen(
 
         is WorkspaceOverlay.X11Display -> {
             TermuxX11DisplayScreen(
-                displays = state.terminal.x11Displays,
+                vncState = state.terminal.vncState,
                 activeDisplayNumber = overlay.displayNumber,
                 onSelectDisplay = viewModel::selectX11Display,
                 onCreateNewDisplay = viewModel::createNewX11Display,
                 onCloseDisplay = viewModel::closeX11Display,
                 onResizeDisplay = viewModel::resizeX11Display,
+                onInstallTigerVnc = {
+                    viewModel.installTigerVnc()
+                    viewModel.openTerminal(initialTab = 0)
+                },
+                onReconnectDisplay = viewModel::reconnectX11Display,
                 onLaunchGuiCommand = viewModel::runCommandOnX11Display,
                 onOpenTerminal = { viewModel.openTerminal(initialTab = 0) },
                 onOpenExtensions = onOpenExtensionsDrawer,

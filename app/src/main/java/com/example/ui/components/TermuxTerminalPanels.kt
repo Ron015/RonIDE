@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -86,6 +87,7 @@ fun BottomTermuxPanel(
 ) {
     val palette = LocalSyntaxPalette.current
     val density = LocalDensity.current
+    val context = LocalContext.current
     val effectiveTab = if (settings.enableCloudFallbackRunner) terminalState.activePaneTab else 0
 
     Column(
@@ -184,6 +186,12 @@ fun BottomTermuxPanel(
             }
             if (effectiveTab == 0) {
                 IconButton(
+                    onClick = { sessionManager.pasteIntoActiveSession(context) },
+                    modifier = Modifier.size(34.dp).testTag("split_paste_btn")
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste to Terminal", tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+                }
+                IconButton(
                     onClick = onClearScreen,
                     modifier = Modifier.size(34.dp).testTag("split_clear_btn")
                 ) {
@@ -271,6 +279,7 @@ fun FullScreenTermuxScreen(
 ) {
     BackHandler(onBack = onBack)
     val palette = LocalSyntaxPalette.current
+    val context = LocalContext.current
     val effectiveTab = if (settings.enableCloudFallbackRunner) terminalState.activePaneTab else 0
 
     Column(
@@ -333,7 +342,7 @@ fun FullScreenTermuxScreen(
                     Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Terminal Output", tint = palette.textPrimary, modifier = Modifier.size(16.dp))
                 }
                 IconButton(
-                    onClick = sessionManager::pasteIntoActiveSession,
+                    onClick = { sessionManager.pasteIntoActiveSession(context) },
                     modifier = Modifier.size(36.dp).testTag("termux_paste_btn")
                 ) {
                     Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste to Terminal", tint = palette.textPrimary, modifier = Modifier.size(16.dp))

@@ -44,7 +44,7 @@ class RonTerminalForegroundService : Service() {
                 releaseLocks()
                 RonX11DisplayCoordinator.cancelGuiNotification(this)
                 Thread {
-                    runCatching { com.termux.x11.TermuxX11Manager.getInstance().shutdownAll() }
+                    runCatching { RonVncServerController.shutdownAll() }
                 }.start()
                 // Notify ViewModel / TermuxSessionManager to terminate all running sessions cleanly
                 onExitAllSessionsListener?.invoke()
@@ -56,12 +56,12 @@ class RonTerminalForegroundService : Service() {
             ACTION_CLOSE_X11_GUI -> {
                 val disp = intent.getIntExtra(
                     com.example.ui.TermuxX11DisplayActivity.EXTRA_DISPLAY_NUMBER,
-                    0
+                    RonVncServerController.DEFAULT_DISPLAY_NUMBER
                 )
                 RonX11DisplayCoordinator.cancelGuiNotification(this)
                 Thread {
                     runCatching {
-                        com.termux.x11.TermuxX11Manager.getInstance().stopDisplay(disp)
+                        RonVncServerController.stopDisplay(disp)
                     }
                 }.start()
                 if (sessionCount <= 0 && wakeLock == null) {

@@ -7,35 +7,31 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MainActivity
 import com.example.data.model.EditorThemeId
+import com.example.data.terminal.RonVncServerController
 import com.example.data.terminal.RonX11DisplayCoordinator
 import com.example.ui.components.TermuxX11DisplayScreen
 import com.example.ui.theme.SpckStudioTheme
 import com.example.util.DevicePerformanceProfile
-import com.termux.x11.TermuxX11Manager
-import com.termux.x11.X11ProtocolTypes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Dedicated Android window Activity for rendering X11 GUI applications from any language
- * (Python Tkinter/Pygame/Qt/Matplotlib, C/C++ X11/GTK/SDL2, Java Swing/AWT, Go, Rust, Ruby, etc.).
- * Pressing Back returns cleanly to the RonIDE editor/terminal while keeping the GUI app alive.
+ * Dedicated Android window Activity for rendering real X11 GUI applications from any language
+ * (Python Tkinter/Pygame/Qt/Matplotlib, C/C++ X11/GTK/SDL2, Java Swing/AWT, Go, Rust, Ruby, etc.)
+ * via Termux `Xvnc` + RonIDE's embedded RFB 3.8 viewer.
  */
 class TermuxX11DisplayActivity : ComponentActivity() {
 
-    private var requestedDisplayState = mutableIntStateOf(0)
+    private var requestedDisplayState = mutableIntStateOf(RonVncServerController.DEFAULT_DISPLAY_NUMBER)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DevicePerformanceProfile.init(applicationContext)
@@ -51,88 +47,67 @@ class TermuxX11DisplayActivity : ComponentActivity() {
 
         val initialDisplay = intent?.getIntExtra(
             EXTRA_DISPLAY_NUMBER,
-            TermuxX11Manager.getInstance().activeDisplayNumber
-        ) ?: TermuxX11Manager.getInstance().activeDisplayNumber
+            RonVncServerController.state.value.activeDisplayNumber
+        ) ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
         requestedDisplayState.intValue = initialDisplay
         currentDisplayNumber = initialDisplay
 
         setContent {
             val scope = rememberCoroutineScope()
-            val mgr = remember { TermuxX11Manager.getInstance() }
-            var displays by remember { mutableStateOf<List<X11ProtocolTypes.DisplaySnapshot>>(mgr.displaySnapshots) }
-            var activeDisplay by remember { mutableIntStateOf(requestedDisplayState.intValue) }
+            val vncState by RonVncServerController.state.collectAsStateWithLifecycle()
+            val targetDisplay = requestedDisplayState.intValue
 
-            LaunchedEffect(requestedDisplayState.intValue) {
-                val target = requestedDisplayState.intValue
-                activeDisplay = target
-                currentDisplayNumber = target
+            LaunchedEffect(targetDisplay) {
+                currentDisplayNumber = targetDisplay
                 withContext(Dispatchers.IO) {
-                    mgr.ensurePreSetupReady()
-                    mgr.createOrGetDisplay(
-                        target,
-                        DevicePerformanceProfile.x11DefaultWidth,
-                        DevicePerformanceProfile.x11DefaultHeight
-                    )
-                    mgr.selectDisplay(target)
-                }
-            }
-
-            DisposableEffect(mgr) {
-                val listener = object : TermuxX11Manager.HostListener {
-                    override fun onDisplaysUpdated(
-                        updated: List<X11ProtocolTypes.DisplaySnapshot>,
-                        activeDisplayNumber: Int
-                    ) {
-                        runOnUiThread {
-                            displays = updated
-                            if (updated.none { it.displayNumber == activeDisplay }) {
-                                activeDisplay = activeDisplayNumber
-                                currentDisplayNumber = activeDisplayNumber
-                            }
-                        }
+                    if (RonVncServerController.refreshInstallStatus()) {
+                        RonVncServerController.ensureXvncStarted(
+                            displayNumber = targetDisplay,
+                            width = DevicePerformanceProfile.x11DefaultWidth,
+                            height = DevicePerformanceProfile.x11DefaultHeight
+                        )
                     }
-
-                    override fun onGuiDisplayNeeded(displayNumber: Int) {
-                        runOnUiThread {
-                            activeDisplay = displayNumber
-                            currentDisplayNumber = displayNumber
-                        }
-                    }
-                }
-                mgr.addHostListener(listener)
-                onDispose {
-                    mgr.removeHostListener(listener)
                 }
             }
 
             SpckStudioTheme(themeId = EditorThemeId.SPCK_DARK) {
                 TermuxX11DisplayScreen(
-                    displays = displays,
-                    activeDisplayNumber = activeDisplay,
+                    vncState = vncState,
+                    activeDisplayNumber = targetDisplay,
                     onSelectDisplay = { num ->
-                        activeDisplay = num
+                        requestedDisplayState.intValue = num
                         currentDisplayNumber = num
-                        scope.launch(Dispatchers.IO) {
-                            mgr.selectDisplay(num)
-                        }
+                        RonVncServerController.selectDisplay(num)
                     },
                     onCreateNewDisplay = {
                         scope.launch(Dispatchers.IO) {
-                            mgr.ensurePreSetupReady()
-                            val created = mgr.createNextDisplay()
-                            withContext(Dispatchers.Main) {
-                                if (created != null) {
-                                    activeDisplay = created.displayNumber
-                                    currentDisplayNumber = created.displayNumber
+                            if (!RonVncServerController.refreshInstallStatus()) {
+                                withContext(Dispatchers.Main) {
                                     Toast.makeText(
                                         this@TermuxX11DisplayActivity,
-                                        "Started Display :${created.displayNumber} (DISPLAY=${created.preferredDisplayEnv})",
+                                        "Install TigerVNC first to create displays",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                return@launch
+                            }
+                            val created = RonVncServerController.createNextDisplay(
+                                width = DevicePerformanceProfile.x11DefaultWidth,
+                                height = DevicePerformanceProfile.x11DefaultHeight
+                            )
+                            withContext(Dispatchers.Main) {
+                                if (created != null) {
+                                    requestedDisplayState.intValue = created
+                                    currentDisplayNumber = created
+                                    Toast.makeText(
+                                        this@TermuxX11DisplayActivity,
+                                        "Started Display :$created (DISPLAY=:$created)",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 } else {
                                     Toast.makeText(
                                         this@TermuxX11DisplayActivity,
-                                        "Unable to start another X11 display",
+                                        "Unable to start another GUI display",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -141,12 +116,25 @@ class TermuxX11DisplayActivity : ComponentActivity() {
                     },
                     onCloseDisplay = { num ->
                         scope.launch(Dispatchers.IO) {
-                            mgr.stopDisplay(num)
+                            RonVncServerController.stopDisplay(num)
                         }
                     },
                     onResizeDisplay = { num, w, h ->
                         scope.launch(Dispatchers.IO) {
-                            mgr.resizeDisplay(num, w, h)
+                            RonVncServerController.resizeDisplay(num, w, h)
+                        }
+                    },
+                    onInstallTigerVnc = {
+                        RonX11DisplayCoordinator.triggerInstallTigerVnc()
+                        returnToMainActivity(MainActivity.EXTRA_NAV_TERMINAL)
+                    },
+                    onReconnectDisplay = { num ->
+                        scope.launch(Dispatchers.IO) {
+                            RonVncServerController.ensureXvncStarted(
+                                displayNumber = num,
+                                width = DevicePerformanceProfile.x11DefaultWidth,
+                                height = DevicePerformanceProfile.x11DefaultHeight
+                            )
                         }
                     },
                     onLaunchGuiCommand = { num, cmd ->
@@ -174,7 +162,7 @@ class TermuxX11DisplayActivity : ComponentActivity() {
         setIntent(intent)
         val disp = intent.getIntExtra(
             EXTRA_DISPLAY_NUMBER,
-            TermuxX11Manager.getInstance().activeDisplayNumber
+            RonVncServerController.state.value.activeDisplayNumber
         )
         requestedDisplayState.intValue = disp
         currentDisplayNumber = disp
@@ -207,7 +195,7 @@ class TermuxX11DisplayActivity : ComponentActivity() {
             private set
 
         @Volatile
-        var currentDisplayNumber: Int = 0
+        var currentDisplayNumber: Int = RonVncServerController.DEFAULT_DISPLAY_NUMBER
             private set
     }
 }

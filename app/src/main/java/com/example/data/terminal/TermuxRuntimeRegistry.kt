@@ -388,22 +388,22 @@ object TermuxRuntimeRegistry {
             uninstallCommand = "echo 'x11-repo is pre-installed by RonIDE'"
         ),
         TermuxExtensionPkg(
-            id = "termux_x11_embedded",
-            displayName = "Termux:X11 Multi-Display Server",
-            pkgName = "termux-x11-nightly",
-            description = "Embedded multi-display X11 GUI server (:0, :1...) built directly into RonIDE",
+            id = "tigervnc_server",
+            displayName = "TigerVNC Display Server (Xvnc)",
+            pkgName = "tigervnc",
+            description = "Official Termux X.Org VNC server (DISPLAY=:1) rendered directly inside RonIDE",
             category = TermuxPkgCategory.DEV_TOOLS,
             tab = TermuxCatalogTab.EXTENSIONS,
             repo = TermuxAptRepo.X11,
-            binaries = listOf("termux-x11"),
-            installCommand = "termux-x11 :0",
-            uninstallCommand = "termux-x11 --list"
+            binaries = listOf("Xvnc", "vncserver"),
+            installCommand = "apt update && apt install -y x11-repo && apt update && apt install -y tigervnc",
+            uninstallCommand = "apt remove -y tigervnc || pkg uninstall -y tigervnc"
         ),
         TermuxExtensionPkg(
             id = "python_tkinter",
             displayName = "Python Tkinter GUI",
             pkgName = "python-tkinter",
-            description = "Tcl/Tk GUI library for building Python desktop apps on Termux:X11",
+            description = "Tcl/Tk GUI library for building Python desktop apps on RonIDE GUI Display (:1)",
             category = TermuxPkgCategory.LANGUAGES,
             tab = TermuxCatalogTab.LIBS,
             repo = TermuxAptRepo.X11,

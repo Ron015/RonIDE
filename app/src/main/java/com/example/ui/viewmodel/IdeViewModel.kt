@@ -164,7 +164,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             isBottomTerminalOpen = s.terminal.isBottomPanelOpen,
             showX11Pill = s.terminal.shouldShowX11Indicator,
             activeX11DisplayNumber = s.terminal.activeX11DisplayNumber,
-            x11WindowCount = s.terminal.x11Displays.sumOf { it.mappedWindows }
+            x11WindowCount = s.terminal.vncState.displays.count { it.isConnected || it.hasVisibleGuiContent }
         )
     }.distinctUntilChanged()
 
@@ -2327,6 +2327,15 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resizeX11Display(displayNumber: Int, width: Int, height: Int) {
         terminalController.resizeX11Display(displayNumber, width, height)
+    }
+
+    fun installTigerVnc() {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        terminalController.installTigerVncInTermux(projectId)
+    }
+
+    fun reconnectX11Display(displayNumber: Int) {
+        terminalController.reconnectX11Display(displayNumber)
     }
 
     fun runCommandOnX11Display(displayNumber: Int, command: String) {

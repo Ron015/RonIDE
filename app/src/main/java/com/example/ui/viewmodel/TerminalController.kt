@@ -4,8 +4,10 @@ import android.content.Context
 import com.example.data.model.CodeLanguage
 import com.example.data.model.WorkspaceOverlay
 import com.example.data.repository.ProjectFileRepository
+import com.example.data.terminal.GuiCodeDetector
 import com.example.data.terminal.MultiLanguageRunner
 import com.example.data.terminal.RonTerminalForegroundService
+import com.example.data.terminal.RonVncServerController
 import com.example.data.terminal.RonX11DisplayCoordinator
 import com.example.data.terminal.RunnerRuntimeSpec
 import com.example.data.terminal.TermuxAptSpeedOptimizer
@@ -14,9 +16,6 @@ import com.example.data.terminal.TermuxRepoCatalogService
 import com.example.data.terminal.TermuxRuntimeRegistry
 import com.example.data.terminal.TermuxSessionManager
 import com.example.util.DevicePerformanceProfile
-import com.termux.shared.termux.TermuxConstants
-import com.termux.x11.TermuxX11Manager
-import com.termux.x11.X11ProtocolTypes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -64,54 +63,15 @@ class TerminalController(
         val fontSizeSp: Int
     )
 
-    private val x11HostListener = object : TermuxX11Manager.HostListener {
-        override fun onDisplaysUpdated(
-            displays: List<X11ProtocolTypes.DisplaySnapshot>,
-            activeDisplayNumber: Int
-        ) {
-            val hasGui = displays.any { it.mappedWindows > 0 }
-            val current = uiState.value.terminal
-            if (current.x11Displays == displays &&
-                current.activeX11DisplayNumber == activeDisplayNumber &&
-                current.hasActiveX11Gui == hasGui
-            ) {
-                return
-            }
-            uiState.update { s ->
-                val updatedOverlay = when (val cur = s.overlay) {
-                    is WorkspaceOverlay.X11Display ->
-                        if (displays.any { it.displayNumber == cur.displayNumber }) cur
-                        else WorkspaceOverlay.X11Display(activeDisplayNumber)
-                    else -> cur
-                }
-                s.copy(
-                    overlay = updatedOverlay,
-                    terminal = s.terminal.copy(
-                        x11Displays = displays,
-                        activeX11DisplayNumber = activeDisplayNumber,
-                        hasActiveX11Gui = hasGui
-                    )
-                )
-            }
-        }
-
-        override fun onGuiDisplayNeeded(displayNumber: Int) {
-            uiState.update { s ->
-                s.copy(
-                    terminal = s.terminal.copy(
-                        activeX11DisplayNumber = displayNumber,
-                        hasActiveX11Gui = true
-                    )
-                )
-            }
-        }
-    }
-
     init {
         RonX11DisplayCoordinator.init(appContext)
         RonX11DisplayCoordinator.setGuiCommandRunner { displayNumber, command ->
             val projectId = uiState.value.activeProject?.id ?: return@setGuiCommandRunner
             runCommandOnX11Display(displayNumber, command, projectId)
+        }
+        RonX11DisplayCoordinator.setInstallTigerVncRunner {
+            val projectId = uiState.value.activeProject?.id ?: return@setInstallTigerVncRunner
+            installTigerVncInTermux(projectId)
         }
         RonTerminalForegroundService.setOnExitAllSessionsListener {
             scope.launch(Dispatchers.Main.immediate) {
@@ -161,13 +121,35 @@ class TerminalController(
                         }
                     }
             }
+            launch {
+                RonVncServerController.state.collect { vnc ->
+                    val hasGui = vnc.hasAnyGuiContent || vnc.hasAnyRunningDisplay
+                    uiState.update { s ->
+                        val updatedOverlay = when (val cur = s.overlay) {
+                            is WorkspaceOverlay.X11Display ->
+                                if (vnc.displays.any { it.displayNumber == cur.displayNumber }) cur
+                                else WorkspaceOverlay.X11Display(vnc.activeDisplayNumber)
+                            else -> cur
+                        }
+                        s.copy(
+                            overlay = updatedOverlay,
+                            terminal = s.terminal.copy(
+                                vncState = vnc,
+                                activeX11DisplayNumber = vnc.activeDisplayNumber,
+                                hasActiveX11Gui = hasGui
+                            )
+                        )
+                    }
+                }
+            }
             launch(Dispatchers.IO) {
-                // Always attach X11 host listener and bind Display :0 immediately with zero delay
-                // so GUI apps (Tkinter, GTK, Qt, Pygame, Java Swing, C/C++, Go, Rust, etc.) connect right away.
-                val x11 = TermuxX11Manager.getInstance()
-                x11.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
-                x11.addHostListener(x11HostListener)
-                x11.ensurePreSetupReady()
+                if (RonVncServerController.refreshInstallStatus()) {
+                    RonVncServerController.ensureXvncStarted(
+                        displayNumber = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+                        width = DevicePerformanceProfile.x11DefaultWidth,
+                        height = DevicePerformanceProfile.x11DefaultHeight
+                    )
+                }
             }
             launch(Dispatchers.IO) {
                 // Defer shell/catalog background startup until first-time setup completes
@@ -192,9 +174,13 @@ class TerminalController(
 
     private suspend fun initializePostSetupServices() {
         sessionManager.prewarmShellProbe()
-        val x11 = TermuxX11Manager.getInstance()
-        x11.addHostListener(x11HostListener)
-        x11.ensurePreSetupReady()
+        if (RonVncServerController.refreshInstallStatus()) {
+            RonVncServerController.ensureXvncStarted(
+                displayNumber = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+                width = DevicePerformanceProfile.x11DefaultWidth,
+                height = DevicePerformanceProfile.x11DefaultHeight
+            )
+        }
 
         // 1. Instantly hydrate Packages UI from previously saved internal storage (0 network)
         val savedCatalog = TermuxRepoCatalogService.loadSavedInternalCatalog(appContext)
@@ -422,15 +408,52 @@ class TerminalController(
             setActivePaneTab(0)
         }
         scope.launch {
-            val displayEnv = withContext(Dispatchers.IO) {
-                val x11 = TermuxX11Manager.getInstance()
-                x11.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
-                x11.addHostListener(x11HostListener)
-                val bound = x11.ensurePreSetupReady()
-                x11.getPreferredDisplayEnv(bound)
+            val usesGui = withContext(Dispatchers.IO) {
+                GuiCodeDetector.usesGuiToolkit(targetFile, pkg.language)
             }
-            val effectiveCmd = "export DISPLAY='$displayEnv' && $runCmd"
-            sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
+            val displayNum = RonVncServerController.state.value.activeDisplayNumber
+                .takeIf { it > 0 } ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
+            val displayEnv = RonVncServerController.displayEnvFor(displayNum)
+            val width = DevicePerformanceProfile.x11DefaultWidth
+            val height = DevicePerformanceProfile.x11DefaultHeight
+
+            val tigerVncInstalled = withContext(Dispatchers.IO) {
+                RonVncServerController.refreshInstallStatus()
+            }
+
+            if (tigerVncInstalled) {
+                val started = withContext(Dispatchers.IO) {
+                    RonVncServerController.ensureXvncStarted(displayNum, width, height)
+                }
+                val effectiveCmd = if (started) {
+                    "export DISPLAY='$displayEnv' && $runCmd"
+                } else {
+                    "${RonVncServerController.buildEnsureXvncShellSnippet(displayNum, width, height)} && export DISPLAY='$displayEnv' && $runCmd"
+                }
+                if (!started) {
+                    RonVncServerController.watchForServerAndConnect(displayNum, autoOpenOnConnect = usesGui)
+                }
+                sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
+                if (usesGui) {
+                    RonVncServerController.markGuiStartedManually(displayNum, targetFile.name)
+                }
+            } else if (usesGui) {
+                // One-time automatic TigerVNC setup in Terminal, then launch Xvnc :1 + the GUI app and auto-open UI!
+                onToast("Installing TigerVNC display server once, then launching GUI...")
+                RonVncServerController.watchForServerAndConnect(
+                    displayNumber = displayNum,
+                    autoOpenOnConnect = true,
+                    timeoutMs = 180_000L,
+                    markInstalling = true
+                )
+                val fullGuiBootstrapCmd = "(${RonVncServerController.buildInstallTigerVncCommand()}) && " +
+                    "${RonVncServerController.buildEnsureXvncShellSnippet(displayNum, width, height)} && " +
+                    "export DISPLAY='$displayEnv' && $runCmd"
+                sessionManager.runCommandInActiveSession(fullGuiBootstrapCmd, projectDir)
+            } else {
+                val effectiveCmd = "export DISPLAY='$displayEnv' && $runCmd"
+                sessionManager.runCommandInActiveSession(effectiveCmd, projectDir)
+            }
         }
     }
 
@@ -609,16 +632,16 @@ class TerminalController(
 
     fun openX11Display(displayNumber: Int? = null) {
         scope.launch(Dispatchers.IO) {
-            val mgr = TermuxX11Manager.getInstance()
-            mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
-            mgr.ensurePreSetupReady()
-            val target = displayNumber ?: mgr.activeDisplayNumber
-            mgr.createOrGetDisplay(
-                target,
-                DevicePerformanceProfile.x11DefaultWidth,
-                DevicePerformanceProfile.x11DefaultHeight
-            )
-            mgr.selectDisplay(target)
+            val target = displayNumber
+                ?: RonVncServerController.state.value.activeDisplayNumber.takeIf { it > 0 }
+                ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
+            if (RonVncServerController.refreshInstallStatus()) {
+                RonVncServerController.ensureXvncStarted(
+                    displayNumber = target,
+                    width = DevicePerformanceProfile.x11DefaultWidth,
+                    height = DevicePerformanceProfile.x11DefaultHeight
+                )
+            }
             uiState.update { s ->
                 s.copy(
                     terminal = s.terminal.copy(activeX11DisplayNumber = target)
@@ -630,68 +653,122 @@ class TerminalController(
         }
     }
 
+    fun installTigerVncInTermux(projectId: String) {
+        val projectDir = fileRepo.getProjectDir(projectId)
+        val displayNum = RonVncServerController.DEFAULT_DISPLAY_NUMBER
+        val w = DevicePerformanceProfile.x11DefaultWidth
+        val h = DevicePerformanceProfile.x11DefaultHeight
+        ensureDefaultSession(projectId)
+        val isFullScreen = uiState.value.overlay is WorkspaceOverlay.Terminal
+        if (!isFullScreen) {
+            toggleBottomPanel(projectId, forceOpen = true, paneTab = 0)
+        } else {
+            setActivePaneTab(0)
+        }
+        RonVncServerController.watchForServerAndConnect(
+            displayNumber = displayNum,
+            autoOpenOnConnect = true,
+            timeoutMs = 180_000L,
+            markInstalling = true
+        )
+        val cmd = "(${RonVncServerController.buildInstallTigerVncCommand()}) && " +
+            RonVncServerController.buildEnsureXvncShellSnippet(displayNum, w, h)
+        sessionManager.runCommandInActiveSession(cmd, projectDir)
+        onToast("Installing TigerVNC (Xvnc) display server...")
+    }
+
+    fun reconnectX11Display(displayNumber: Int) {
+        scope.launch(Dispatchers.IO) {
+            val ok = RonVncServerController.ensureXvncStarted(
+                displayNumber = displayNumber,
+                width = DevicePerformanceProfile.x11DefaultWidth,
+                height = DevicePerformanceProfile.x11DefaultHeight
+            )
+            if (!ok && !RonVncServerController.isTigerVncInstalled()) {
+                onToast("Install TigerVNC first to start Display :$displayNumber")
+            }
+        }
+    }
+
     fun createNewX11Display() {
         scope.launch(Dispatchers.IO) {
-            val mgr = TermuxX11Manager.getInstance()
-            mgr.configureTmpDir(File(TermuxConstants.TERMUX_PREFIX_DIR, "tmp").absolutePath)
-            mgr.ensurePreSetupReady()
-            val created = mgr.createNextDisplay()
+            if (!RonVncServerController.refreshInstallStatus()) {
+                onToast("Install TigerVNC first to start GUI displays")
+                return@launch
+            }
+            val created = RonVncServerController.createNextDisplay(
+                width = DevicePerformanceProfile.x11DefaultWidth,
+                height = DevicePerformanceProfile.x11DefaultHeight
+            )
             if (created == null) {
-                onToast("Unable to start another X11 display")
+                onToast("Unable to start another GUI display")
                 return@launch
             }
             uiState.update { s ->
                 s.copy(
-                    terminal = s.terminal.copy(activeX11DisplayNumber = created.displayNumber)
+                    terminal = s.terminal.copy(activeX11DisplayNumber = created)
                 )
             }
             withContext(Dispatchers.Main) {
-                RonX11DisplayCoordinator.openDisplayActivity(appContext, created.displayNumber)
+                RonX11DisplayCoordinator.openDisplayActivity(appContext, created)
             }
-            onToast("Started X11 Display :${created.displayNumber} (DISPLAY=${created.preferredDisplayEnv})")
+            onToast("Started GUI Display :$created (DISPLAY=:$created)")
         }
     }
 
     fun selectX11Display(displayNumber: Int) {
-        scope.launch(Dispatchers.IO) {
-            TermuxX11Manager.getInstance().selectDisplay(displayNumber)
-            uiState.update { s ->
-                s.copy(
-                    overlay = if (s.overlay is WorkspaceOverlay.X11Display) {
-                        WorkspaceOverlay.X11Display(displayNumber)
-                    } else s.overlay,
-                    terminal = s.terminal.copy(activeX11DisplayNumber = displayNumber)
-                )
-            }
+        RonVncServerController.selectDisplay(displayNumber)
+        uiState.update { s ->
+            s.copy(
+                overlay = if (s.overlay is WorkspaceOverlay.X11Display) {
+                    WorkspaceOverlay.X11Display(displayNumber)
+                } else s.overlay,
+                terminal = s.terminal.copy(activeX11DisplayNumber = displayNumber)
+            )
         }
     }
 
     fun closeX11Display(displayNumber: Int) {
         scope.launch(Dispatchers.IO) {
-            TermuxX11Manager.getInstance().stopDisplay(displayNumber)
-            onToast("Closed X11 Display :$displayNumber")
+            RonVncServerController.stopDisplay(displayNumber)
+            onToast("Closed GUI Display :$displayNumber")
         }
     }
 
     fun resizeX11Display(displayNumber: Int, width: Int, height: Int) {
         scope.launch(Dispatchers.IO) {
-            TermuxX11Manager.getInstance().resizeDisplay(displayNumber, width, height)
+            RonVncServerController.resizeDisplay(displayNumber, width, height)
         }
     }
 
     fun runCommandOnX11Display(displayNumber: Int, command: String, projectId: String) {
         val projectDir = fileRepo.getProjectDir(projectId)
         ensureDefaultSession(projectId)
-        val displayEnv = TermuxX11Manager.getInstance().getPreferredDisplayEnv(displayNumber)
-        val wrapped = "export DISPLAY='$displayEnv' && ($command) &"
-        sessionManager.runCommandInActiveSession(wrapped, projectDir)
-        onToast("Launched on DISPLAY=$displayEnv")
+        val displayEnv = RonVncServerController.displayEnvFor(displayNumber)
+        scope.launch {
+            val w = DevicePerformanceProfile.x11DefaultWidth
+            val h = DevicePerformanceProfile.x11DefaultHeight
+            val installed = withContext(Dispatchers.IO) { RonVncServerController.refreshInstallStatus() }
+            val cmd = if (installed) {
+                withContext(Dispatchers.IO) {
+                    RonVncServerController.ensureXvncStarted(displayNumber, w, h)
+                }
+                "export DISPLAY='$displayEnv' && ($command) &"
+            } else {
+                RonVncServerController.watchForServerAndConnect(displayNumber, autoOpenOnConnect = true, markInstalling = true)
+                "(${RonVncServerController.buildInstallTigerVncCommand()}) && " +
+                    "${RonVncServerController.buildEnsureXvncShellSnippet(displayNumber, w, h)} && " +
+                    "export DISPLAY='$displayEnv' && ($command) &"
+            }
+            sessionManager.runCommandInActiveSession(cmd, projectDir)
+            onToast("Launched on DISPLAY=$displayEnv")
+        }
     }
 
     fun onCleared() {
         RonTerminalForegroundService.setOnExitAllSessionsListener(null)
         RonX11DisplayCoordinator.setGuiCommandRunner(null)
-        TermuxX11Manager.getInstance().removeHostListener(x11HostListener)
+        RonX11DisplayCoordinator.setInstallTigerVncRunner(null)
         sessionManager.destroyAll()
     }
 }

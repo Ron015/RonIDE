@@ -1,14 +1,23 @@
 package com.example.ui.components
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Typeface
+import android.net.Uri
 import android.util.Log
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -68,6 +77,8 @@ import com.example.data.model.CodeRunResult
 import com.example.data.model.EditorFontChoice
 import com.example.data.model.OpenTab
 import com.example.data.terminal.MultiLanguageRunner
+import com.example.data.terminal.RonVncServerController
+import com.example.data.terminal.RonX11DisplayCoordinator
 import com.example.data.terminal.RunnerRuntimeSpec
 import com.example.data.terminal.TermuxSessionManager
 import com.example.ui.theme.LocalSyntaxPalette
@@ -164,7 +175,7 @@ fun TermuxTerminalViewHost(
 
                 override fun shouldBackButtonBeMappedToEscape(): Boolean = false
 
-                override fun shouldEnforceCharBasedInput(): Boolean = true
+                override fun shouldEnforceCharBasedInput(): Boolean = false
 
                 override fun shouldUseCtrlSpaceWorkaround(): Boolean = false
 
@@ -172,7 +183,17 @@ fun TermuxTerminalViewHost(
 
                 override fun copyModeChanged(copyMode: Boolean) = Unit
 
-                override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?): Boolean = false
+                override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?): Boolean {
+                    if (keyCode == KeyEvent.KEYCODE_PASTE) {
+                        sessionManager.pasteIntoActiveSession(ctx)
+                        return true
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_V && e != null && e.isCtrlPressed && (e.isShiftPressed || e.isAltPressed)) {
+                        sessionManager.pasteIntoActiveSession(ctx)
+                        return true
+                    }
+                    return false
+                }
 
                 override fun onKeyUp(keyCode: Int, e: KeyEvent?): Boolean = false
 
@@ -236,11 +257,32 @@ fun TermuxTerminalViewHost(
                 tv.attachSession(session)
             }
             viewHolder = tv
-            tv
+            val container = object : FrameLayout(ctx) {
+                override fun showContextMenuForChild(originalView: View?): Boolean {
+                    showTerminalMoreMenu(tv, ctx, sessionManager)
+                    return true
+                }
+
+                override fun showContextMenuForChild(originalView: View?, x: Float, y: Float): Boolean {
+                    showTerminalMoreMenu(tv, ctx, sessionManager)
+                    return true
+                }
+            }
+            container.setBackgroundColor(bgArgb)
+            container.addView(
+                tv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            container
         },
-        update = { tv ->
+        update = { container ->
+            val tv = (container.getChildAt(0) as? TerminalView) ?: return@AndroidView
             sessionManager.bindTerminalView(tv)
             if (lastAppliedBgArgb != bgArgb) {
+                container.setBackgroundColor(bgArgb)
                 tv.setBackgroundColor(bgArgb)
                 lastAppliedBgArgb = bgArgb
             }
@@ -261,6 +303,112 @@ fun TermuxTerminalViewHost(
             }
         }
     )
+}
+
+private fun showTerminalMoreMenu(
+    terminalView: TerminalView,
+    context: Context,
+    sessionManager: TermuxSessionManager
+) {
+    val hostContext = context.findHostActivity() ?: context
+    val storedSelection = runCatching { terminalView.storedSelectedText }.getOrNull().orEmpty()
+    val currentSession = terminalView.mTermSession ?: sessionManager.getActiveSession()
+
+    val actions = mutableListOf<Pair<String, () -> Unit>>()
+    actions += "Paste" to {
+        sessionManager.pasteIntoActiveSession(hostContext)
+    }
+    if (storedSelection.isNotBlank()) {
+        actions += "Copy selected text" to {
+            val cm = hostContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("RonIDE Terminal", storedSelection))
+            Toast.makeText(hostContext, "Copied selection", Toast.LENGTH_SHORT).show()
+        }
+        actions += "Share selected text" to {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, storedSelection)
+            }
+            runCatching { hostContext.startActivity(Intent.createChooser(shareIntent, "Share selected text")) }
+        }
+    }
+    actions += "Select URL" to {
+        val urls = sessionManager.extractUrlsFromActiveTranscript()
+        if (urls.isEmpty()) {
+            Toast.makeText(hostContext, "No URLs found in terminal output", Toast.LENGTH_SHORT).show()
+        } else {
+            AlertDialog.Builder(hostContext)
+                .setTitle("Select URL")
+                .setItems(urls.toTypedArray()) { _, idx ->
+                    val chosen = urls[idx]
+                    val cm = hostContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("URL", chosen))
+                    Toast.makeText(hostContext, "Copied URL", Toast.LENGTH_SHORT).show()
+                    runCatching {
+                        hostContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(chosen)))
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+    actions += "Copy full output" to {
+        sessionManager.copyActiveTranscript()
+    }
+    actions += "Share transcript" to {
+        val transcript = sessionManager.getActiveTranscriptText()
+        if (transcript.isBlank()) {
+            Toast.makeText(hostContext, "Terminal buffer is empty", Toast.LENGTH_SHORT).show()
+        } else {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, transcript)
+            }
+            runCatching { hostContext.startActivity(Intent.createChooser(shareIntent, "Share terminal transcript")) }
+        }
+    }
+    actions += "Clear screen" to {
+        sessionManager.clearActiveScreen()
+    }
+    actions += "Reset terminal" to {
+        sessionManager.resetActiveSession()
+    }
+    actions += "Open GUI Display (:${RonVncServerController.state.value.activeDisplayNumber})" to {
+        RonX11DisplayCoordinator.openDisplayActivity(
+            hostContext,
+            RonVncServerController.state.value.activeDisplayNumber
+        )
+    }
+    actions += "Increase font size" to {
+        sessionManager.adjustFontSize(1)
+    }
+    actions += "Decrease font size" to {
+        sessionManager.adjustFontSize(-1)
+    }
+    if (currentSession != null && currentSession.isRunning) {
+        actions += "Kill process (PID ${currentSession.pid})" to {
+            AlertDialog.Builder(hostContext)
+                .setTitle("Kill process")
+                .setMessage("Terminate the current terminal session (PID ${currentSession.pid})?")
+                .setPositiveButton("Kill") { _, _ ->
+                    runCatching { currentSession.finishIfRunning() }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    val labels = actions.map { it.first }.toTypedArray()
+    AlertDialog.Builder(hostContext)
+        .setTitle("Terminal Actions")
+        .setItems(labels) { _, which ->
+            actions.getOrNull(which)?.second?.invoke()
+            runCatching { terminalView.unsetStoredSelectedText() }
+        }
+        .setOnDismissListener {
+            runCatching { terminalView.unsetStoredSelectedText() }
+        }
+        .show()
 }
 
 private fun Context.findHostActivity(): Activity? {
