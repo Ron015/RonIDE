@@ -9,7 +9,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example"
+    namespace = "com.ronide"
 
     compileSdk {
         version = release(36) {
@@ -24,8 +24,8 @@ android {
         // which blocks executing Linux binaries (bash, apt, dpkg, etc.) from app data ($PREFIX/bin).
         targetSdk = 28
 
-        versionCode = 19
-        versionName = "1.0.18"
+        versionCode = 20
+        versionName = "1.0.19"
 
         testInstrumentationRunner =
             "androidx.test.runner.AndroidJUnitRunner"

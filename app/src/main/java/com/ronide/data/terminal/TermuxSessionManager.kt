@@ -1,0 +1,619 @@
+package com.ronide.data.terminal
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.ronide.data.model.TermuxSessionMeta
+import com.ronide.util.DevicePerformanceProfile
+import com.termux.app.RonTermuxBridge
+import com.termux.shared.shell.TermuxShellEnvironmentClient
+import com.termux.shared.termux.TermuxConstants
+import com.termux.terminal.TerminalColors
+import com.termux.terminal.TerminalEmulator
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.TextStyle
+import com.termux.view.TerminalView
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Session registry managing official upstream [com.termux.terminal.TerminalSession] instances
+ * backed by native `libtermux.so` PTYs and the official unmodified Termux shell/APT/dpkg binaries.
+ */
+class TermuxSessionManager(
+    private val appContext: Context,
+    private val onSessionOutputSettled: () -> Unit,
+    private val onToast: (String) -> Unit
+) {
+    private val sessionsMap = ConcurrentHashMap<String, TerminalSession>()
+    private val _sessionList = MutableStateFlow<List<TermuxSessionMeta>>(emptyList())
+    val sessionList: StateFlow<List<TermuxSessionMeta>> = _sessionList.asStateFlow()
+
+    private val _activeSessionId = MutableStateFlow<String?>(null)
+    val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
+
+    private val _ctrlSticky = MutableStateFlow(false)
+    val ctrlSticky: StateFlow<Boolean> = _ctrlSticky.asStateFlow()
+
+    private val _altSticky = MutableStateFlow(false)
+    val altSticky: StateFlow<Boolean> = _altSticky.asStateFlow()
+
+    private val _terminalFontSizeSp = MutableStateFlow(13)
+    val terminalFontSizeSp: StateFlow<Int> = _terminalFontSizeSp.asStateFlow()
+
+    private var activeTerminalViewRef: WeakReference<TerminalView>? = null
+    private val pendingCommands = ConcurrentHashMap<String, MutableList<String>>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenUpdateScheduled = AtomicBoolean(false)
+    private val firstOpenUpgradeChecked = AtomicBoolean(false)
+    private val screenUpdateRunnable = Runnable {
+        screenUpdateScheduled.set(false)
+        activeTerminalViewRef?.get()?.onScreenUpdated()
+    }
+    private var sessionCounter = 1
+
+    private fun scheduleTerminalScreenUpdate() {
+        if (screenUpdateScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed(
+                screenUpdateRunnable,
+                DevicePerformanceProfile.terminalRedrawIntervalMs
+            )
+        }
+    }
+
+    private val sessionClient = object : TerminalSessionClient {
+        override fun onTextChanged(changedSession: TerminalSession) {
+            val view = activeTerminalViewRef?.get()
+            if (view != null && view.mTermSession === changedSession) {
+                scheduleTerminalScreenUpdate()
+            }
+        }
+
+        override fun onTitleChanged(changedSession: TerminalSession) {
+            val title = changedSession.title?.takeIf { it.isNotBlank() } ?: return
+            _sessionList.update { list ->
+                list.map { meta ->
+                    if (meta.id == changedSession.mHandle) meta.copy(title = title) else meta
+                }
+            }
+        }
+
+        override fun onSessionFinished(finishedSession: TerminalSession) {
+            val exitCode = finishedSession.exitStatus
+            _sessionList.update { list ->
+                list.map { meta ->
+                    if (meta.id == finishedSession.mHandle) {
+                        meta.copy(isRunning = false, exitStatus = exitCode)
+                    } else meta
+                }
+            }
+            activeTerminalViewRef?.get()?.onScreenUpdated()
+            syncForegroundNotification()
+            onSessionOutputSettled()
+        }
+
+        override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
+            if (text.isNullOrEmpty()) return
+            val ctx = activeTerminalViewRef?.get()?.context ?: appContext
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("RonIDE Terminal", text))
+            onToast("Copied to clipboard")
+        }
+
+        override fun onPasteTextFromClipboard(session: TerminalSession?) {
+            pasteIntoSessionInternal(session ?: getActiveSession(), activeTerminalViewRef?.get()?.context)
+        }
+
+        override fun onBell(session: TerminalSession) = Unit
+
+        override fun onColorsChanged(session: TerminalSession) {
+            activeTerminalViewRef?.get()?.onScreenUpdated()
+        }
+
+        override fun onTerminalCursorStateChange(state: Boolean) {
+            activeTerminalViewRef?.get()?.setTerminalCursorBlinkerState(state, true)
+        }
+
+        override fun getTerminalCursorStyle(): Int = TerminalEmulator.DEFAULT_TERMINAL_CURSOR_STYLE
+
+        override fun logError(tag: String?, message: String?) {
+            Log.e(tag ?: "Termux", message.orEmpty())
+        }
+
+        override fun logWarn(tag: String?, message: String?) {
+            Log.w(tag ?: "Termux", message.orEmpty())
+        }
+
+        override fun logInfo(tag: String?, message: String?) {
+            Log.i(tag ?: "Termux", message.orEmpty())
+        }
+
+        override fun logDebug(tag: String?, message: String?) {
+            Log.d(tag ?: "Termux", message.orEmpty())
+        }
+
+        override fun logVerbose(tag: String?, message: String?) {
+            Log.v(tag ?: "Termux", message.orEmpty())
+        }
+
+        override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {
+            Log.e(tag ?: "Termux", message.orEmpty(), e)
+        }
+
+        override fun logStackTrace(tag: String?, e: Exception?) {
+            Log.e(tag ?: "Termux", "Exception", e)
+        }
+    }
+
+    /**
+     * Ensures the lightweight `termux-x11` helper CLI is available for the embedded X11 display.
+     */
+    fun prewarmShellProbe() {
+        ensureX11CliHelper(TermuxConstants.TERMUX_PREFIX_DIR)
+        TermuxAptSpeedOptimizer.ensureOptimizedAptConfig(appContext)
+    }
+
+    private fun syncForegroundNotification() {
+        val runningCount = _sessionList.value.count { it.isRunning }
+        RonTerminalForegroundService.syncWithSessionCount(appContext, runningCount)
+    }
+
+    fun invalidateShellProbeCache() = Unit
+
+    fun bindTerminalView(view: TerminalView?) {
+        activeTerminalViewRef = if (view != null) WeakReference(view) else null
+    }
+
+    fun unbindTerminalView(view: TerminalView) {
+        if (activeTerminalViewRef?.get() === view) {
+            activeTerminalViewRef = null
+        }
+    }
+
+    fun onSessionEmulatorReady(session: TerminalSession?) {
+        if (session == null) return
+        val queued = pendingCommands.remove(session.mHandle) ?: return
+        if (queued.isEmpty()) return
+        mainHandler.postDelayed({
+            if (session.pid > 0 && session.isRunning) {
+                queued.forEach { cmd -> session.write(cmd) }
+            }
+        }, 250L)
+    }
+
+    fun ensureDefaultSession(workingDir: File): TerminalSession {
+        val current = getActiveSession()
+        if (current != null) return current
+        return createSession(workingDir)
+    }
+
+    fun getActiveSession(): TerminalSession? {
+        val id = _activeSessionId.value
+        return (if (id != null) sessionsMap[id] else null)
+            ?: _sessionList.value.firstOrNull()?.id?.let { sessionsMap[it] }
+    }
+
+    fun getSession(sessionId: String): TerminalSession? = sessionsMap[sessionId]
+
+    fun createSession(workingDir: File, customName: String? = null): TerminalSession {
+        val safeDir = if (workingDir.exists() && workingDir.isDirectory) workingDir else appContext.filesDir
+        val prefixDir = TermuxConstants.TERMUX_PREFIX_DIR
+        val prefixBin = TermuxConstants.TERMUX_BIN_PREFIX_DIR
+
+        ensureX11CliHelper(prefixDir)
+        TermuxAptSpeedOptimizer.ensureOptimizedAptConfig(appContext)
+        if (RonVncServerController.isTigerVncInstalled()) {
+            Thread {
+                RonVncServerController.ensureXvncStarted(
+                    displayNumber = RonVncServerController.DEFAULT_DISPLAY_NUMBER,
+                    width = DevicePerformanceProfile.x11DefaultWidth,
+                    height = DevicePerformanceProfile.x11DefaultHeight
+                )
+            }.start()
+        }
+
+        val envMap = buildEnvMap(safeDir, prefixBin)
+        val launch = resolveOfficialShellLaunch(prefixBin)
+        val env = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
+
+        val session = TerminalSession(
+            launch.executable,
+            safeDir.absolutePath,
+            launch.args,
+            env,
+            DevicePerformanceProfile.terminalTranscriptRows,
+            sessionClient
+        )
+        val label = customName ?: "${launch.displayName} ${sessionCounter++}"
+        session.mSessionName = label
+
+        sessionsMap[session.mHandle] = session
+        val meta = TermuxSessionMeta(
+            id = session.mHandle,
+            title = label,
+            workingDirPath = safeDir.absolutePath,
+            isRunning = true
+        )
+        _sessionList.update { it + meta }
+        _activeSessionId.value = session.mHandle
+        syncForegroundNotification()
+        return session
+    }
+
+    private fun buildEnvMap(
+        safeDir: File,
+        prefixBin: File
+    ): LinkedHashMap<String, String> {
+        val hasBash = File(prefixBin, "bash").exists()
+        val isFailSafe = !hasBash && !File(prefixBin, "sh").exists()
+        val envClient = TermuxShellEnvironmentClient()
+        val baseEnv = runCatching {
+            envClient.buildEnvironment(appContext, isFailSafe, safeDir.absolutePath)
+        }.getOrElse { emptyArray() }
+
+        val envMap = linkedMapOf<String, String>()
+        baseEnv.forEach { entry ->
+            val idx = entry.indexOf('=')
+            if (idx > 0) {
+                envMap[entry.substring(0, idx)] = entry.substring(idx + 1)
+            }
+        }
+        envMap["PS1"] = "RonIDE$ "
+
+        // Environment variables for real Termux Xvnc (:1) GUI display across all languages/toolkits
+        val activeDisp = RonVncServerController.state.value.activeDisplayNumber
+            .takeIf { it > 0 } ?: RonVncServerController.DEFAULT_DISPLAY_NUMBER
+        envMap.remove("WAYLAND_DISPLAY")
+        envMap["DISPLAY"] = RonVncServerController.displayEnvFor(activeDisp)
+        envMap["XDG_SESSION_TYPE"] = "x11"
+        envMap["GDK_BACKEND"] = "x11"
+        envMap["QT_QPA_PLATFORM"] = "xcb"
+        envMap["SDL_VIDEODRIVER"] = "x11"
+        envMap["WINIT_UNIX_BACKEND"] = "x11"
+        envMap["AWT_TOOLKIT"] = "XToolkit"
+        envMap["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        envMap["NO_AT_BRIDGE"] = "1"
+        return envMap
+    }
+
+    fun selectSession(sessionId: String) {
+        if (sessionsMap.containsKey(sessionId)) {
+            _activeSessionId.value = sessionId
+        }
+    }
+
+    fun restartActiveSession(workingDir: File) {
+        val active = getActiveSession()
+        if (active != null) {
+            val oldId = active.mHandle
+            val oldTitle = active.mSessionName
+            val carriedCommands = pendingCommands.remove(oldId)
+            runCatching { active.finishIfRunning() }
+            sessionsMap.remove(oldId)
+            _sessionList.update { it.filterNot { m -> m.id == oldId } }
+            val created = createSession(workingDir, oldTitle)
+            if (!carriedCommands.isNullOrEmpty()) {
+                pendingCommands.getOrPut(created.mHandle) { mutableListOf() }.addAll(carriedCommands)
+            }
+        } else {
+            createSession(workingDir)
+        }
+    }
+
+    fun closeSession(sessionId: String, fallbackWorkingDir: File?) {
+        val removed = sessionsMap.remove(sessionId)
+        runCatching { removed?.finishIfRunning() }
+        val remaining = _sessionList.value.filterNot { it.id == sessionId }
+        _sessionList.value = remaining
+        if (remaining.isEmpty()) {
+            _activeSessionId.value = null
+            if (fallbackWorkingDir != null) {
+                createSession(fallbackWorkingDir)
+            } else {
+                syncForegroundNotification()
+            }
+        } else {
+            if (_activeSessionId.value == sessionId) {
+                _activeSessionId.value = remaining.last().id
+            }
+            syncForegroundNotification()
+        }
+    }
+
+    fun writeToActiveSession(text: String) {
+        val session = getActiveSession() ?: return
+        if (session.pid > 0 && session.isRunning) {
+            session.write(text)
+        } else if (session.pid == 0) {
+            pendingCommands.getOrPut(session.mHandle) { mutableListOf() }.add(text)
+        }
+    }
+
+    fun runCommandInActiveSession(command: String, fallbackWorkingDir: File) {
+        val session = ensureDefaultSession(fallbackWorkingDir)
+        val line = if (command.endsWith("\n")) command else "$command\n"
+        if (session.pid > 0 && session.isRunning) {
+            session.write(line)
+        } else if (session.pid == 0) {
+            pendingCommands.getOrPut(session.mHandle) { mutableListOf() }.add(line)
+        }
+    }
+
+    /**
+     * Runs `apt update && apt upgrade -y && apt install -y tur-repo && apt update` once on first
+     * terminal open, keeping official `termux-main` as the main repository while installing `tur-repo`
+     * cleanly as a secondary repository via APT.
+     */
+    fun runFirstOpenAptUpgradeIfNeeded(workingDir: File) {
+        if (!firstOpenUpgradeChecked.compareAndSet(false, true)) return
+        val prefs = appContext.getSharedPreferences("ronide_terminal_prefs", Context.MODE_PRIVATE)
+        val key = "first_open_apt_upgrade_done_v3"
+        if (prefs.getBoolean(key, false)) return
+        prefs.edit().putBoolean(key, true).apply()
+        runCommandInActiveSession("apt update && apt upgrade -y && apt install -y tur-repo && apt update", workingDir)
+    }
+
+    fun sendCtrlC() {
+        val session = getActiveSession() ?: return
+        if (session.isRunning) {
+            session.write(byteArrayOf(0x03), 0, 1)
+        }
+    }
+
+    fun clearActiveScreen() {
+        val session = getActiveSession() ?: return
+        if (session.isRunning) {
+            session.write(byteArrayOf(0x0C), 0, 1)
+        }
+    }
+
+    fun toggleCtrlSticky() {
+        _ctrlSticky.value = !_ctrlSticky.value
+    }
+
+    fun toggleAltSticky() {
+        _altSticky.value = !_altSticky.value
+    }
+
+    fun consumeCtrlSticky(): Boolean {
+        val was = _ctrlSticky.value
+        if (was) _ctrlSticky.value = false
+        return was
+    }
+
+    fun consumeAltSticky(): Boolean {
+        val was = _altSticky.value
+        if (was) _altSticky.value = false
+        return was
+    }
+
+    fun adjustFontSize(deltaSp: Int) {
+        _terminalFontSizeSp.value = (_terminalFontSizeSp.value + deltaSp).coerceIn(9, 24)
+    }
+
+    fun setFontSize(sizeSp: Int) {
+        _terminalFontSizeSp.value = sizeSp.coerceIn(9, 24)
+    }
+
+    fun copyActiveTranscript() {
+        val text = getActiveTranscriptText()
+        if (text.isBlank()) {
+            onToast("Terminal buffer is empty")
+            return
+        }
+        val ctx = activeTerminalViewRef?.get()?.context ?: appContext
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Termux Output", text))
+        onToast("Copied terminal output")
+    }
+
+    fun getActiveTranscriptText(): String {
+        val session = getActiveSession() ?: return ""
+        return session.emulator?.screen?.transcriptText?.trim().orEmpty()
+    }
+
+    fun extractUrlsFromActiveTranscript(): List<String> {
+        val text = getActiveTranscriptText()
+        if (text.isBlank()) return emptyList()
+        val regex = Regex("""https?://[^\s<>'"`\]\[(){},;]+""", RegexOption.IGNORE_CASE)
+        return regex.findAll(text)
+            .map { it.value.trimEnd('.', ',', ':', ';', ')', ']') }
+            .distinct()
+            .toList()
+            .reversed()
+    }
+
+    fun resetActiveSession() {
+        val session = getActiveSession() ?: return
+        runCatching { session.reset() }
+        activeTerminalViewRef?.get()?.onScreenUpdated()
+        onToast("Terminal reset")
+    }
+
+    fun pasteIntoActiveSession(preferredContext: Context? = null) {
+        pasteIntoSessionInternal(getActiveSession(), preferredContext ?: activeTerminalViewRef?.get()?.context)
+    }
+
+    private fun pasteIntoSessionInternal(
+        session: TerminalSession?,
+        preferredContext: Context?,
+        allowFocusRetry: Boolean = true
+    ) {
+        val target = session ?: getActiveSession() ?: return
+        val text = readClipboardText(preferredContext)
+        if (!text.isNullOrEmpty()) {
+            val emu = target.emulator
+            if (emu != null) {
+                emu.paste(text)
+            } else {
+                val sanitized = text
+                    .replace(Regex("(\u001B|[\u0080-\u009F])"), "")
+                    .replace("\r\n", "\r")
+                    .replace("\n", "\r")
+                target.write(sanitized)
+            }
+            activeTerminalViewRef?.get()?.onScreenUpdated()
+            return
+        }
+        // On Android 10+ / Samsung OneUI, dismissing the floating ActionMode temporarily shifts
+        // window focus so getPrimaryClip() can return null for ~20-40ms. Retry once after focus settles.
+        if (allowFocusRetry) {
+            mainHandler.postDelayed({
+                val retryCtx = activeTerminalViewRef?.get()?.context ?: preferredContext
+                val retryText = readClipboardText(retryCtx)
+                if (!retryText.isNullOrEmpty()) {
+                    val emu = target.emulator
+                    if (emu != null) {
+                        emu.paste(retryText)
+                    } else {
+                        val sanitized = retryText
+                            .replace(Regex("(\u001B|[\u0080-\u009F])"), "")
+                            .replace("\r\n", "\r")
+                            .replace("\n", "\r")
+                        target.write(sanitized)
+                    }
+                    activeTerminalViewRef?.get()?.onScreenUpdated()
+                } else {
+                    onToast("Clipboard is empty")
+                }
+            }, 60L)
+        } else {
+            onToast("Clipboard is empty")
+        }
+    }
+
+    private fun readClipboardText(preferredContext: Context?): String? {
+        val contexts = listOfNotNull(preferredContext, activeTerminalViewRef?.get()?.context, appContext)
+            .distinct()
+        for (ctx in contexts) {
+            val text = runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@runCatching null
+                val clip = cm.primaryClip ?: return@runCatching null
+                if (clip.itemCount <= 0) return@runCatching null
+                val item = clip.getItemAt(0) ?: return@runCatching null
+                item.coerceToText(ctx)?.toString()?.takeIf { it.isNotEmpty() }
+                    ?: item.text?.toString()?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            if (!text.isNullOrEmpty()) return text
+        }
+        return null
+    }
+
+    fun applyThemeColors(bgArgb: Int, fgArgb: Int, cursorArgb: Int) {
+        TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_BACKGROUND] = bgArgb
+        TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_FOREGROUND] = fgArgb
+        TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_CURSOR] = cursorArgb
+        sessionsMap.values.forEach { session ->
+            session.emulator?.mColors?.let { colors ->
+                colors.reset(TextStyle.COLOR_INDEX_BACKGROUND)
+                colors.reset(TextStyle.COLOR_INDEX_FOREGROUND)
+                colors.reset(TextStyle.COLOR_INDEX_CURSOR)
+            }
+        }
+        activeTerminalViewRef?.get()?.let { view ->
+            view.setBackgroundColor(bgArgb)
+            view.onScreenUpdated()
+        }
+    }
+
+    fun destroyAll() {
+        sessionsMap.values.forEach { runCatching { it.finishIfRunning() } }
+        sessionsMap.clear()
+        _sessionList.value = emptyList()
+        _activeSessionId.value = null
+        RonTerminalForegroundService.stop(appContext)
+    }
+
+    private data class ShellLaunch(
+        val executable: String,
+        val args: Array<String>,
+        val displayName: String
+    )
+
+    private fun resolveOfficialShellLaunch(prefixBin: File): ShellLaunch {
+        val bashFile = File(prefixBin, "bash")
+        if (bashFile.exists()) {
+            return ShellLaunch(
+                executable = bashFile.absolutePath,
+                args = arrayOf("-bash"),
+                displayName = "bash"
+            )
+        }
+        val shFile = File(prefixBin, "sh")
+        if (shFile.exists()) {
+            return ShellLaunch(
+                executable = shFile.absolutePath,
+                args = arrayOf("-sh"),
+                displayName = "sh"
+            )
+        }
+        return ShellLaunch("/system/bin/sh", arrayOf("-sh"), "sh")
+    }
+
+    /**
+     * Ensures the lightweight `$PREFIX/bin/termux-x11` helper CLI starts/manages real `Xvnc`.
+     */
+    fun ensureX11CliHelper(prefixDir: File) {
+        if (!prefixDir.exists()) return
+        runCatching {
+            val binDir = File(prefixDir, "bin").apply { mkdirs() }
+            val x11Bin = File(binDir, "termux-x11")
+            val x11Script = """
+                |#!${prefixDir.absolutePath}/bin/bash
+                |DISP="1"
+                |GEOM="1280x720"
+                |STOP="0"
+                |XSTARTUP=""
+                |while [ "${'$'}#" -gt 0 ]; do
+                |  case "${'$'}1" in
+                |    :[0-9]*) DISP="${'$'}{1#:}" ;;
+                |    --stop) STOP="1" ;;
+                |    --resize|-geometry) shift; GEOM="${'$'}1" ;;
+                |    -xstartup) shift; XSTARTUP="${'$'}1" ;;
+                |  esac
+                |  shift
+                |done
+                |PORT=${'$'}((5900 + DISP))
+                |if [ "${'$'}STOP" = "1" ]; then
+                |  pkill -f "Xvnc :${'$'}DISP" 2>/dev/null || true
+                |  rm -f "${'$'}PREFIX/tmp/.X${'$'}DISP-lock" "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP"
+                |  echo "Stopped display :${'$'}DISP"
+                |  exit 0
+                |fi
+                |if ! command -v Xvnc >/dev/null 2>&1; then
+                |  echo "Installing TigerVNC (Xvnc)..."
+                |  apt update && apt install -y x11-repo && apt update && apt install -y tigervnc
+                |fi
+                |if ! [ -S "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP" ]; then
+                |  rm -f "${'$'}PREFIX/tmp/.X${'$'}DISP-lock" "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP"
+                |  mkdir -p "${'$'}PREFIX/tmp/.X11-unix"
+                |  Xvnc :${'$'}DISP -geometry "${'$'}GEOM" -depth 24 -SecurityTypes None -localhost -rfbport "${'$'}PORT" -AlwaysShared -AcceptSetDesktopSize -dpi 96 >/dev/null 2>&1 &
+                |  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                |    [ -S "${'$'}PREFIX/tmp/.X11-unix/X${'$'}DISP" ] && break
+                |    sleep 0.2
+                |  done
+                |fi
+                |export DISPLAY=":${'$'}DISP"
+                |echo "RonIDE GUI Display ready: DISPLAY=:${'$'}DISP (VNC port ${'$'}PORT)"
+                |if [ -n "${'$'}XSTARTUP" ]; then
+                |  eval "${'$'}XSTARTUP"
+                |fi
+                |""".trimMargin()
+            if (!x11Bin.exists() || x11Bin.readText() != x11Script) {
+                x11Bin.writeText(x11Script)
+                x11Bin.setExecutable(true, false)
+            }
+        }
+    }
+}
