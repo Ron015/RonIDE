@@ -65,5 +65,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_SECTION = "extra_open_section"
         const val EXTRA_NAV_TERMINAL = "terminal"
         const val EXTRA_NAV_EXTENSIONS = "extensions"
+        const val EXTRA_NAV_CLONE_PROGRESS = "clone_progress"
     }
 }

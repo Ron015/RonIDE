@@ -8,6 +8,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ronide.BuildConfig
+import com.ronide.data.git.CloneStage
+import com.ronide.data.git.GitCloneNotificationHelper
 import com.ronide.data.git.GitEngine
 import com.ronide.data.git.GitHubApiClient
 import com.ronide.data.git.LocalHistoryStore
@@ -99,6 +101,26 @@ data class EditorPaneSlice(
 )
 
 @Immutable
+data class CloneProgressState(
+    val isActive: Boolean = false,
+    val isHidden: Boolean = false,
+    val repoName: String = "",
+    val repoUrl: String = "",
+    val branch: String = "",
+    val tokenOverride: String = "",
+    val stage: CloneStage = CloneStage.CONNECTING,
+    val stageLabel: String = "Preparing...",
+    val percent: Int = 0,
+    val indeterminate: Boolean = true,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = -1L,
+    val extractedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val currentFile: String = "",
+    val errorMessage: String? = null
+)
+
+@Immutable
 data class IdeUiState(
     val projects: List<ProjectInfo> = emptyList(),
     val activeProject: ProjectInfo? = null,
@@ -130,7 +152,8 @@ data class IdeUiState(
     val localRevisions: List<LocalFileRevision> = emptyList(),
     val gitHubHub: GitHubHubState = GitHubHubState(),
     val terminal: TerminalUiState = TerminalUiState(),
-    val appUpdateState: UpdateCheckState = UpdateCheckState.Idle
+    val appUpdateState: UpdateCheckState = UpdateCheckState.Idle,
+    val cloneProgress: CloneProgressState? = null
 ) {
     val activeTab: OpenTab? get() = openTabs.firstOrNull { it.relativePath == activeTabPath }
     val allSnippets: List<CodeSnippet> get() = customSnippets + EmmetAndCompletion.builtInSnippets
@@ -157,6 +180,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     val showCommandPaletteFlow: Flow<Boolean> = _uiState.map { it.showCommandPalette }.distinctUntilChanged()
     val missingRuntimePromptFlow: Flow<MissingRuntimePrompt?> = _uiState.map { it.terminal.missingRuntimePrompt }.distinctUntilChanged()
     val bottomTerminalOpenFlow: Flow<Boolean> = _uiState.map { it.terminal.isBottomPanelOpen }.distinctUntilChanged()
+    val cloneProgressFlow: Flow<CloneProgressState?> = _uiState.map { it.cloneProgress }.distinctUntilChanged()
 
     val toolbarSliceFlow: Flow<ToolbarUiSlice> = _uiState.map { s ->
         val active = s.activeTab
@@ -236,6 +260,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var diagnosticsJob: Job? = null
     private var completionsJob: Job? = null
+    private var activeCloneJob: Job? = null
     private var lastUndoSnapshotMs: Long = 0L
     private var consoleIdSeq = 1L
 
@@ -1409,20 +1434,214 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun gitCloneRepository(repoUrl: String, branch: String, tokenOverride: String = "") {
+        val current = _uiState.value.cloneProgress
+        if (current != null && current.isActive && activeCloneJob?.isActive == true) {
+            _uiState.update { it.copy(cloneProgress = it.cloneProgress?.copy(isHidden = false)) }
+            showToast("Already cloning ${current.repoName}")
+            return
+        }
+
+        val appCtx = getApplication<Application>()
+        val parsed = GitHubApiClient.parseOwnerRepo(repoUrl)
+        val displayRepo = parsed?.let { "${it.first}/${it.second}" }
+            ?: repoUrl.trim().substringAfterLast('/').removeSuffix(".git").ifBlank { "Repository" }
+        val displayBranch = branch.trim().ifBlank { "default" }
         val effectiveToken = effectiveGitHubToken(tokenOverride)
         val author = effectiveAuthorName()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
-            gitEngine.cloneRemoteRepository(repoUrl, branch, effectiveToken, author)
-                .onSuccess { projectId ->
-                    val projects = fileRepository.listProjects()
-                    val cloned = projects.firstOrNull { it.id == projectId }
-                    if (cloned != null) openProjectInternal(cloned)
-                    showToast("Cloned repository successfully")
+
+        val initialState = CloneProgressState(
+            isActive = true,
+            isHidden = false,
+            repoName = displayRepo,
+            repoUrl = repoUrl.trim(),
+            branch = displayBranch,
+            tokenOverride = tokenOverride,
+            stage = CloneStage.CONNECTING,
+            stageLabel = "Connecting to $displayRepo...",
+            percent = 2,
+            indeterminate = true
+        )
+        _uiState.update { it.copy(cloneProgress = initialState) }
+        GitCloneNotificationHelper.showProgress(
+            context = appCtx,
+            repoName = displayRepo,
+            branch = displayBranch,
+            stageLabel = initialState.stageLabel,
+            percent = 2,
+            indeterminate = true,
+            bytesDownloaded = 0L,
+            totalBytes = -1L,
+            extractedFiles = 0,
+            totalFiles = 0
+        )
+
+        activeCloneJob = viewModelScope.launch {
+            var lastEmitMs = 0L
+            var lastStage = CloneStage.CONNECTING
+            try {
+                val result = gitEngine.cloneRemoteRepository(
+                    repoUrl = repoUrl,
+                    branch = branch,
+                    token = effectiveToken,
+                    authorName = author
+                ) { update ->
+                    val now = System.currentTimeMillis()
+                    val isImportant = update.stage != lastStage || update.percent >= 100
+                    if (!isImportant && now - lastEmitMs < 110L) return@cloneRemoteRepository
+                    lastEmitMs = now
+                    lastStage = update.stage
+
+                    _uiState.update { state ->
+                        val prev = state.cloneProgress ?: initialState
+                        state.copy(
+                            cloneProgress = prev.copy(
+                                isActive = update.stage != CloneStage.COMPLETED && update.stage != CloneStage.FAILED,
+                                stage = update.stage,
+                                stageLabel = update.stageLabel,
+                                percent = update.percent,
+                                indeterminate = update.indeterminate,
+                                bytesDownloaded = if (update.bytesDownloaded > 0L) update.bytesDownloaded else prev.bytesDownloaded,
+                                totalBytes = if (update.totalBytes > 0L) update.totalBytes else prev.totalBytes,
+                                extractedFiles = update.extractedFiles,
+                                totalFiles = update.totalFiles,
+                                currentFile = update.currentFile,
+                                errorMessage = null
+                            )
+                        )
+                    }
+
+                    if (update.stage != CloneStage.COMPLETED && update.stage != CloneStage.FAILED) {
+                        val snap = _uiState.value.cloneProgress
+                        GitCloneNotificationHelper.showProgress(
+                            context = appCtx,
+                            repoName = displayRepo,
+                            branch = snap?.branch ?: displayBranch,
+                            stageLabel = update.stageLabel,
+                            percent = update.percent,
+                            indeterminate = update.indeterminate,
+                            bytesDownloaded = snap?.bytesDownloaded ?: update.bytesDownloaded,
+                            totalBytes = snap?.totalBytes ?: update.totalBytes,
+                            extractedFiles = update.extractedFiles,
+                            totalFiles = update.totalFiles
+                        )
+                    }
                 }
-                .onFailure { err -> showToast(err.message ?: "Clone failed") }
-            _uiState.update { it.copy(isBusy = false) }
+
+                result
+                    .onSuccess { cloneResult ->
+                        val projects = fileRepository.listProjects()
+                        val cloned = projects.firstOrNull { it.id == cloneResult.projectId }
+                        if (cloned != null) openProjectInternal(cloned)
+
+                        GitCloneNotificationHelper.showCompleted(
+                            context = appCtx,
+                            repoName = cloneResult.repoName,
+                            branch = cloneResult.branch,
+                            fileCount = cloneResult.fileCount
+                        )
+
+                        val wasHidden = _uiState.value.cloneProgress?.isHidden == true
+                        if (wasHidden) {
+                            _uiState.update { it.copy(cloneProgress = null) }
+                        } else {
+                            _uiState.update { state ->
+                                val prev = state.cloneProgress ?: initialState
+                                state.copy(
+                                    cloneProgress = prev.copy(
+                                        isActive = false,
+                                        branch = cloneResult.branch,
+                                        stage = CloneStage.COMPLETED,
+                                        stageLabel = "Cloned ${cloneResult.fileCount} files from ${cloneResult.branch}",
+                                        percent = 100,
+                                        indeterminate = false,
+                                        extractedFiles = cloneResult.fileCount,
+                                        totalFiles = cloneResult.fileCount,
+                                        currentFile = "",
+                                        errorMessage = null
+                                    )
+                                )
+                            }
+                        }
+                        showToast("Cloned ${cloneResult.repoName} (${cloneResult.fileCount} files)")
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Clone failed"
+                        GitCloneNotificationHelper.showFailed(appCtx, displayRepo, msg)
+                        val wasHidden = _uiState.value.cloneProgress?.isHidden == true
+                        _uiState.update { state ->
+                            val prev = state.cloneProgress ?: initialState
+                            state.copy(
+                                cloneProgress = if (wasHidden) null else prev.copy(
+                                    isActive = false,
+                                    stage = CloneStage.FAILED,
+                                    stageLabel = "Clone failed",
+                                    indeterminate = false,
+                                    errorMessage = msg
+                                )
+                            )
+                        }
+                        showToast(msg)
+                    }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                GitCloneNotificationHelper.cancel(appCtx)
+                _uiState.update { it.copy(cloneProgress = null) }
+                showToast("Clone cancelled")
+            } finally {
+                activeCloneJob = null
+            }
         }
+    }
+
+    fun hideCloneProgress() {
+        val cur = _uiState.value.cloneProgress ?: return
+        if (!cur.isActive) {
+            _uiState.update { it.copy(cloneProgress = null) }
+            return
+        }
+        _uiState.update { it.copy(cloneProgress = cur.copy(isHidden = true)) }
+        GitCloneNotificationHelper.showProgress(
+            context = getApplication(),
+            repoName = cur.repoName,
+            branch = cur.branch,
+            stageLabel = cur.stageLabel,
+            percent = cur.percent,
+            indeterminate = cur.indeterminate,
+            bytesDownloaded = cur.bytesDownloaded,
+            totalBytes = cur.totalBytes,
+            extractedFiles = cur.extractedFiles,
+            totalFiles = cur.totalFiles
+        )
+        showToast("Cloning in background — check notification bar")
+    }
+
+    fun showCloneProgress() {
+        val cur = _uiState.value.cloneProgress ?: return
+        _uiState.update { it.copy(cloneProgress = cur.copy(isHidden = false)) }
+    }
+
+    fun cancelClone() {
+        activeCloneJob?.cancel()
+        activeCloneJob = null
+        GitCloneNotificationHelper.cancel(getApplication())
+        _uiState.update { it.copy(cloneProgress = null) }
+    }
+
+    fun dismissCloneProgress() {
+        val cur = _uiState.value.cloneProgress ?: return
+        if (cur.isActive) {
+            hideCloneProgress()
+        } else {
+            _uiState.update { it.copy(cloneProgress = null) }
+        }
+    }
+
+    fun retryFailedClone() {
+        val cur = _uiState.value.cloneProgress ?: return
+        val url = cur.repoUrl
+        val branch = if (cur.branch == "default") "" else cur.branch
+        val tokenOverride = cur.tokenOverride
+        _uiState.update { it.copy(cloneProgress = null) }
+        gitCloneRepository(url, branch, tokenOverride)
     }
 
     fun gitPullRemote(fastForwardOnly: Boolean = false) {

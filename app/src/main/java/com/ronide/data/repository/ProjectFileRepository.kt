@@ -79,9 +79,9 @@ class ProjectFileRepository(private val context: Context) {
             "node_modules", ".gradle", "build", "dist", ".next", ".nuxt",
             "__pycache__", ".venv", "venv", "target", ".idea", ".cache", "Pods"
         )
-        private const val MAX_TREE_NODES = 2500
-        private const val MAX_TREE_DEPTH = 10
-        private const val MAX_COUNT_FILES = 5000
+        private const val MAX_TREE_NODES = 5000
+        private const val MAX_TREE_DEPTH = 12
+        private const val MAX_COUNT_FILES = 10000
     }
 
     private fun readLinkedProjects(): MutableMap<String, String> {
@@ -332,6 +332,21 @@ class ProjectFileRepository(private val context: Context) {
         }
         writeProjectMeta(projectDir, cleanName, badge)
         buildProjectInfo(projectDir)
+    }
+
+    suspend fun createEmptyProject(
+        name: String,
+        badge: String
+    ): ProjectInfo = withContext(Dispatchers.IO) {
+        val cleanName = name.trim().ifEmpty { "Cloned Project" }
+        val folderId = generateUniqueFolderId(cleanName)
+        val projectDir = File(projectsRoot, folderId).apply { mkdirs() }
+        writeProjectMeta(projectDir, cleanName, badge)
+        buildProjectInfo(projectDir)
+    }
+
+    fun getTempCacheDir(): File = File(context.cacheDir, "ronide_git_tmp").apply {
+        if (!exists()) runCatching { mkdirs() }
     }
 
     suspend fun deleteProject(projectId: String): Boolean = withContext(Dispatchers.IO) {

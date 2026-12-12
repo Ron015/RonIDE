@@ -87,6 +87,7 @@ import com.ronide.data.model.EditorThemeId
 import com.ronide.data.model.WorkspaceOverlay
 import com.ronide.data.terminal.IdeFirstTimeSetupRunner
 import com.ronide.ui.components.BottomTermuxPanel
+import com.ronide.ui.components.CloneProgressDialog
 import com.ronide.ui.components.CodeEditorPane
 import com.ronide.ui.components.CommandPaletteDialog
 import com.ronide.ui.components.CommitDiffViewerScreen
@@ -98,6 +99,7 @@ import com.ronide.ui.components.FirstTimeSetupScreen
 import com.ronide.ui.components.FlatLoadingBar
 import com.ronide.ui.components.FullScreenTermuxScreen
 import com.ronide.ui.components.GitHubHubScreen
+import com.ronide.ui.components.HiddenCloneBanner
 import com.ronide.ui.components.LivePreviewScreen
 import com.ronide.ui.components.LocalHistoryScreen
 import com.ronide.ui.components.MissingRuntimeInstallDialog
@@ -153,6 +155,9 @@ fun SpckIdeApp(
                 viewModel.closeOverlay()
                 viewModel.selectDrawerTab(DrawerTab.EXTENSIONS)
                 chromeState.isDrawerOpen = true
+            }
+            com.ronide.MainActivity.EXTRA_NAV_CLONE_PROGRESS -> {
+                viewModel.showCloneProgress()
             }
         }
         onConsumeNavTarget()
@@ -211,8 +216,9 @@ fun SpckIdeApp(
     val hasActiveTerminalSession = keepScreenOn.terminal.sessions.any { it.isRunning } ||
         keepScreenOn.terminal.isBottomPanelOpen ||
         keepScreenOn.overlay is WorkspaceOverlay.Terminal
-    LaunchedEffect(hasActiveTerminalSession) {
-        if (hasActiveTerminalSession && !askedNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val hasActiveClone = keepScreenOn.cloneProgress?.isActive == true
+    LaunchedEffect(hasActiveTerminalSession, hasActiveClone) {
+        if ((hasActiveTerminalSession || hasActiveClone) && !askedNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -220,7 +226,7 @@ fun SpckIdeApp(
             if (!granted) {
                 askedNotificationPermission = true
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
+            } else if (hasActiveTerminalSession) {
                 RonTerminalForegroundService.refreshIfRunning(context)
             }
         }
@@ -996,6 +1002,7 @@ private fun DrawerSection(
         onGitSetRemote = viewModel::gitSetRemote,
         onGitCreateGitHubRepo = viewModel::createGitHubRepo,
         onGitAddGitHubAccount = viewModel::addGitHubAccount,
+        onGitSelectGitHubAccount = viewModel::selectGitHubAccount,
         onGitRefreshMyRepos = viewModel::loadMyGitHubRepos,
         onGitPull = { ff -> viewModel.gitPullRemote(ff) },
         onGitPush = { msg, force -> viewModel.gitPushRemote(msg, force) },
@@ -1291,6 +1298,7 @@ private fun GlobalDialogsHost(
 ) {
     val showCommandPalette by viewModel.showCommandPaletteFlow.collectAsStateWithLifecycle(initialValue = false)
     val missingRuntimePrompt by viewModel.missingRuntimePromptFlow.collectAsStateWithLifecycle(initialValue = null)
+    val cloneProgress by viewModel.cloneProgressFlow.collectAsStateWithLifecycle(initialValue = null)
 
     if (showCommandPalette) {
         val fileTree = remember(showCommandPalette) { viewModel.uiState.value.fileTree }
@@ -1360,6 +1368,31 @@ private fun GlobalDialogsHost(
             },
             onDismiss = viewModel::dismissMissingRuntimePrompt
         )
+    }
+
+    cloneProgress?.let { progress ->
+        if (!progress.isHidden) {
+            CloneProgressDialog(
+                state = progress,
+                onHideToBackground = viewModel::hideCloneProgress,
+                onCancel = viewModel::cancelClone,
+                onDismiss = viewModel::dismissCloneProgress,
+                onRetry = viewModel::retryFailedClone
+            )
+        } else if (progress.isActive) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 56.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                HiddenCloneBanner(
+                    state = progress,
+                    onExpand = viewModel::showCloneProgress,
+                    onCancel = viewModel::cancelClone
+                )
+            }
+        }
     }
 }
 

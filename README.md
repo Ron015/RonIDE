@@ -76,7 +76,7 @@
 - **Pinch-to-Zoom & Typography**: Smooth two-finger pinch-to-zoom (`8–36 sp`), configurable line-height spacing, indent guides, active-line highlighting, word wrap, and bundled monospace fonts (**JetBrains Mono**, **Roboto Mono**, System Mono).
 - **Single-File & Global Search/Replace**: Instant in-editor search and replace with case-sensitive & regex toggles, plus full-project global search.
 - **Smart Productivity Tools**: Multi-tab bar, Emmet abbreviation expansion, live autocomplete chips, auto-indent, auto-close brackets/quotes, touch coding-symbols extra row, undo/redo stacks, and a quick **Command Palette**.
-- **8 Built-in IDE Themes**: `Spck Dark`, `Dracula`, `Monokai`, `One Dark`, `Ayu Dark`, `OLED Black`, `GitHub Light`, and `Xcode Light`.
+- **8 Built-in IDE Themes**: `RonIDE Dark`, `Dracula`, `Monokai`, `One Dark`, `Ayu Dark`, `OLED Black`, `GitHub Light`, and `Xcode Light`.
 
 ### 🐧 Embedded Linux Terminal (Termux Core)
 - **Full Native PTY Engine**: Powered by upstream Termux modules (`:terminal-emulator`, `:terminal-view`, `:termux-shared`, `:termux-app`) with native `libtermux.so` and bundled multi-ABI Linux bootstrap.
@@ -152,7 +152,7 @@ RonIDE/
 │       │   ├── terminal/        # TermuxSessionManager, APT catalog, Mirror optimizer, Xvnc/RFB client
 │       │   └── update/          # AppUpdateChecker (GitHub Releases API)
 │       ├── editor/              # SyntaxHighlighter, Emmet, AutoBlockCompleter, LanguageCatalog
-│       └── ui/                  # SpckIdeApp, Editor, Drawer, Packages, Terminal, Preview, Git, Credits
+│       └── ui/                  # RonIDE App, Editor, Drawer, Packages, Terminal, Preview, Git, Credits
 ├── terminal-emulator/           # Upstream Termux terminal emulator & native libtermux.so PTY
 ├── terminal-view/               # Upstream Termux TerminalView Android UI widget
 ├── termux-shared/               # Termux shared shell utilities & environment definitions

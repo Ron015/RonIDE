@@ -72,7 +72,7 @@ enum class CodeLanguage(
 }
 
 enum class EditorThemeId(val displayName: String, val isDark: Boolean) {
-    SPCK_DARK("Spck Dark", true),
+    SPCK_DARK("RonIDE Dark", true),
     DRACULA("Dracula", true),
     MONOKAI("Monokai", true),
     ONE_DARK("One Dark Pro", true),
@@ -503,7 +503,7 @@ data class EditorSettings(
     val defaultPreviewViewport: ViewportMode = ViewportMode.FULL,
     val terminalFontSizeSp: Int = 13,
     val gitAuthorName: String = "Developer",
-    val gitAuthorEmail: String = "dev@spckstudio.local",
+    val gitAuthorEmail: String = "dev@ronide.local",
     val gitToken: String = "",
     val enableCloudFallbackRunner: Boolean = false,
     val customRunnerUrl: String = ""

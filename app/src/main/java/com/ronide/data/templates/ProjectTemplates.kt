@@ -212,7 +212,7 @@ input {
 }
             """.trimIndent(),
             "js/main.js" to """
-// Interactive Spck Studio Starter
+// Interactive RonIDE Starter
 let count = 0;
 const countEl = document.getElementById('count');
 const incBtn = document.getElementById('incBtn');
@@ -275,7 +275,7 @@ console.log('$projectName initialized successfully!');
             "README.md" to """
 # $projectName
 
-Welcome to **Spck Studio**!
+Welcome to **RonIDE**!
 
 ## Features Included
 - Multi-file syntax highlighting (HTML, CSS, JS, TS, JSX, JSON, Markdown, SVG)
@@ -523,7 +523,7 @@ console.log('Compiled TypeScript profile:', profile);
     <div class="p-6 rounded-2xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 border border-sky-400/30">
       <span class="text-xs font-bold uppercase tracking-widest text-sky-400">Tailwind CSS</span>
       <h1 class="text-3xl font-extrabold mt-2">$projectName</h1>
-      <p class="text-slate-300 mt-2 text-sm">Utility-first responsive design running live inside Spck Studio.</p>
+      <p class="text-slate-300 mt-2 text-sm">Utility-first responsive design running live inside RonIDE.</p>
     </div>
     <div class="grid grid-cols-2 gap-4">
       <div class="p-4 rounded-xl bg-slate-900 border border-slate-800">
@@ -666,7 +666,7 @@ tick();
             "README.md" to """
 # $projectName
 
-> Live Markdown documentation rendered right inside **Spck Studio**.
+> Live Markdown documentation rendered right inside **RonIDE**.
 
 ## Quick Overview
 - **Live Preview**: Tap the green Play button to render styled Markdown.
@@ -675,7 +675,7 @@ tick();
 ### Example Code Block
 ```javascript
 const greet = (name) => `Hello, ${'$'}{name}!`;
-console.log(greet('Spck Studio'));
+console.log(greet('RonIDE'));
 ```
 
 ### Checklist

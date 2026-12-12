@@ -189,4 +189,60 @@ class X11TransportAndRegistryTest {
         assertEquals("https://github.com/Ron015", checker.GITHUB_PROFILE_URL)
         assertEquals("https://instagram.com/Ron015_", checker.INSTAGRAM_URL)
     }
+
+    @Test
+    fun gitArchiveExtractionClonesMoreThan65FilesAndBlocksZipSlip() {
+        val tempZip = File.createTempFile("gh_clone_test_", ".zip")
+        val targetDir = File.createTempFile("gh_clone_out_", "_dir").apply {
+            delete()
+            mkdirs()
+        }
+        val escapedFile = File(targetDir.parentFile, "zip_slip_evil.txt")
+        try {
+            val binaryBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x7F)
+            java.util.zip.ZipOutputStream(tempZip.outputStream().buffered()).use { zos ->
+                // 125 source files (> 65 old cap) inside standard GitHub zipball root folder
+                for (i in 1..125) {
+                    val entry = java.util.zip.ZipEntry("Ron015-RonIDE-a1b2c3d/src/module_${i / 25}/file_$i.kt")
+                    zos.putNextEntry(entry)
+                    zos.write("package demo\nval id = $i\n".toByteArray())
+                    zos.closeEntry()
+                }
+                // Binary asset file (must be preserved completely)
+                zos.putNextEntry(java.util.zip.ZipEntry("Ron015-RonIDE-a1b2c3d/assets/logo.png"))
+                zos.write(binaryBytes)
+                zos.closeEntry()
+
+                // Malicious Zip Slip traversal entry (must be rejected)
+                zos.putNextEntry(java.util.zip.ZipEntry("Ron015-RonIDE-a1b2c3d/../../zip_slip_evil.txt"))
+                zos.write("evil".toByteArray())
+                zos.closeEntry()
+            }
+
+            var lastExtracted = 0
+            var reportedTotal = 0
+            val count = com.ronide.data.git.GitEngine.extractGitHubZipArchive(
+                zipFile = tempZip,
+                targetDir = targetDir,
+                onFileProgress = { extracted, total, _ ->
+                    lastExtracted = extracted
+                    reportedTotal = total
+                }
+            )
+
+            assertEquals(126, count)
+            assertEquals(126, lastExtracted)
+            assertEquals(126, reportedTotal)
+            assertTrue(File(targetDir, "src/module_0/file_1.kt").isFile)
+            assertTrue(File(targetDir, "src/module_5/file_125.kt").isFile)
+            val extractedBin = File(targetDir, "assets/logo.png")
+            assertTrue(extractedBin.isFile)
+            assertTrue(binaryBytes.contentEquals(extractedBin.readBytes()))
+            assertTrue(!escapedFile.exists())
+        } finally {
+            tempZip.delete()
+            targetDir.deleteRecursively()
+            escapedFile.delete()
+        }
+    }
 }

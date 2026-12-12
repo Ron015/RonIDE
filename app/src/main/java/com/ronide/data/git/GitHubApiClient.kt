@@ -102,18 +102,28 @@ class GitHubApiClient {
     suspend fun listMyRepos(token: String): Result<List<GitHubRepoItem>> = withContext(Dispatchers.IO) {
         if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("Add and select a GitHub account first"))
         runCatching {
-            val res = execute(
-                "GET",
-                "https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator,organization_member",
-                token
-            )
-            if (!res.isSuccess) error(res.errorMessage("Failed to load repositories"))
-            val arr = JSONArray(res.body)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    add(parseRepo(arr.getJSONObject(i)))
+            val allRepos = mutableListOf<GitHubRepoItem>()
+            val seenIds = HashSet<Long>()
+            val perPage = 100
+            for (page in 1..5) {
+                val res = execute(
+                    "GET",
+                    "https://api.github.com/user/repos?sort=updated&per_page=$perPage&page=$page&affiliation=owner,collaborator,organization_member",
+                    token
+                )
+                if (!res.isSuccess) {
+                    if (page == 1) error(res.errorMessage("Failed to load repositories")) else break
                 }
+                val arr = JSONArray(res.body)
+                for (i in 0 until arr.length()) {
+                    val repo = parseRepo(arr.getJSONObject(i))
+                    if (seenIds.add(repo.id)) {
+                        allRepos.add(repo)
+                    }
+                }
+                if (arr.length() < perPage) break
             }
+            allRepos
         }
     }
 

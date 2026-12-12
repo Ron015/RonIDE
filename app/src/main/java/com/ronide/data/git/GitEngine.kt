@@ -9,16 +9,52 @@ import com.ronide.data.model.GitRepoState
 import com.ronide.data.model.GitStashEntry
 import com.ronide.data.model.LocalCommitFileDiff
 import com.ronide.data.repository.ProjectFileRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
+
+enum class CloneStage {
+    CONNECTING,
+    DOWNLOADING,
+    EXTRACTING,
+    FINALIZING,
+    COMPLETED,
+    FAILED
+}
+
+data class CloneProgressUpdate(
+    val stage: CloneStage,
+    val stageLabel: String,
+    val percent: Int,
+    val indeterminate: Boolean = false,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = -1L,
+    val extractedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val currentFile: String = ""
+)
+
+data class CloneResult(
+    val projectId: String,
+    val repoName: String,
+    val branch: String,
+    val fileCount: Int
+)
 
 class GitEngine(
     private val fileRepo: ProjectFileRepository,
@@ -27,8 +63,16 @@ class GitEngine(
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -400,63 +444,175 @@ class GitEngine(
         repoUrl: String,
         branch: String,
         token: String,
-        authorName: String
-    ): Result<String> = withContext(Dispatchers.IO) {
+        authorName: String,
+        onProgress: (CloneProgressUpdate) -> Unit = {}
+    ): Result<CloneResult> = withContext(Dispatchers.IO) {
+        var tempZip: File? = null
+        var createdProjectId: String? = null
         try {
+            currentCoroutineContext().ensureActive()
             val parsed = GitHubApiClient.parseOwnerRepo(repoUrl)
                 ?: return@withContext Result.failure(
                     IllegalArgumentException("Enter a valid GitHub URL (e.g. https://github.com/owner/repo)")
                 )
             val (owner, repo) = parsed
 
-            val targetBranch = branch.trim().ifEmpty {
+            onProgress(
+                CloneProgressUpdate(
+                    stage = CloneStage.CONNECTING,
+                    stageLabel = "Connecting to $owner/$repo...",
+                    percent = 2,
+                    indeterminate = true
+                )
+            )
+
+            val requestedBranch = branch.trim()
+            val targetBranch = requestedBranch.ifEmpty {
                 fetchGitHubDefaultBranch(owner, repo, token) ?: "main"
             }
+            currentCoroutineContext().ensureActive()
 
-            val remoteHeadSha = apiClient.fetchBranchHeadSha(owner, repo, targetBranch, token).orEmpty()
-            val treeUrl = "https://api.github.com/repos/$owner/$repo/git/trees/$targetBranch?recursive=1"
-            val treeJson = executeGitHubGet(treeUrl, token)
-                ?: return@withContext Result.failure(IllegalStateException("Unable to fetch repository tree for $owner/$repo ($targetBranch)."))
+            val remoteHeadSha = runCatching {
+                apiClient.fetchBranchHeadSha(owner, repo, targetBranch, token).orEmpty()
+            }.getOrDefault("")
 
-            val treeArray = treeJson.optJSONArray("tree")
-                ?: return@withContext Result.failure(IllegalStateException("Repository tree is empty"))
+            val cacheDir = fileRepo.getTempCacheDir()
+            tempZip = File.createTempFile("clone_${repo.take(24)}_", ".zip", cacheDir)
 
-            val filesMap = linkedMapOf<String, String>()
-            var fetchedCount = 0
-            for (i in 0 until treeArray.length()) {
-                val item = treeArray.getJSONObject(i)
-                if (item.optString("type") != "blob") continue
-                val path = item.optString("path")
-                val size = item.optLong("size", 0)
-                if (size > 350_000 || isLikelyBinary(path)) continue
-                if (fetchedCount >= 65) break
+            onProgress(
+                CloneProgressUpdate(
+                    stage = CloneStage.DOWNLOADING,
+                    stageLabel = "Downloading archive ($targetBranch)...",
+                    percent = 6,
+                    indeterminate = true
+                )
+            )
 
-                val rawContent = fetchGitHubFileContent(owner, repo, targetBranch, path, token)
-                if (rawContent != null) {
-                    filesMap[path] = rawContent
-                    fetchedCount++
+            val resolvedBranch = downloadGitHubArchiveWithFallback(
+                owner = owner,
+                repo = repo,
+                preferredBranch = targetBranch,
+                allowMasterFallback = requestedBranch.isEmpty() && targetBranch == "main",
+                token = token,
+                destFile = tempZip
+            ) { downloadedBytes, totalBytes ->
+                val pct = if (totalBytes > 0L) {
+                    (6 + ((downloadedBytes.toDouble() / totalBytes.toDouble()) * 44.0).toInt()).coerceIn(6, 50)
+                } else {
+                    // Smooth logarithmic estimate when server uses chunked encoding without Content-Length
+                    val mb = downloadedBytes / (1024.0 * 1024.0)
+                    (8 + (40.0 * (1.0 - kotlin.math.exp(-mb / 4.0))).toInt()).coerceIn(8, 48)
                 }
+                onProgress(
+                    CloneProgressUpdate(
+                        stage = CloneStage.DOWNLOADING,
+                        stageLabel = "Downloading archive...",
+                        percent = pct,
+                        indeterminate = false,
+                        bytesDownloaded = downloadedBytes,
+                        totalBytes = totalBytes
+                    )
+                )
             }
 
-            if (filesMap.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("No readable source files found in $owner/$repo"))
+            currentCoroutineContext().ensureActive()
+
+            val project = fileRepo.createEmptyProject(name = repo, badge = "GIT")
+            createdProjectId = project.id
+            val projectDir = fileRepo.getProjectDir(project.id)
+
+            onProgress(
+                CloneProgressUpdate(
+                    stage = CloneStage.EXTRACTING,
+                    stageLabel = "Inspecting archive...",
+                    percent = 52,
+                    indeterminate = false
+                )
+            )
+
+            val extractedCount = extractGitHubZipArchive(
+                zipFile = tempZip,
+                targetDir = projectDir,
+                checkActive = {
+                    if (Thread.currentThread().isInterrupted) throw CancellationException("Clone cancelled")
+                },
+                onFileProgress = { extracted, total, relPath ->
+                    val pct = if (total > 0) {
+                        (52 + ((extracted.toDouble() / total.toDouble()) * 40.0).toInt()).coerceIn(52, 92)
+                    } else 70
+                    onProgress(
+                        CloneProgressUpdate(
+                            stage = CloneStage.EXTRACTING,
+                            stageLabel = "Extracting files...",
+                            percent = pct,
+                            indeterminate = false,
+                            extractedFiles = extracted,
+                            totalFiles = total,
+                            currentFile = relPath
+                        )
+                    )
+                }
+            )
+
+            if (extractedCount == 0) {
+                fileRepo.deleteProject(project.id)
+                createdProjectId = null
+                return@withContext Result.failure(
+                    IllegalStateException("Repository archive was empty for $owner/$repo ($resolvedBranch)")
+                )
             }
 
-            val project = fileRepo.createProjectFromMap(name = repo, badge = "GIT", files = filesMap)
+            currentCoroutineContext().ensureActive()
+            onProgress(
+                CloneProgressUpdate(
+                    stage = CloneStage.FINALIZING,
+                    stageLabel = "Initializing Git metadata ($extractedCount files)...",
+                    percent = 95,
+                    indeterminate = false,
+                    extractedFiles = extractedCount,
+                    totalFiles = extractedCount
+                )
+            )
+
             initRepo(project.id, repoUrl.trim())
-            branchesFile(project.id).writeText(JSONObject().apply { put(targetBranch, "") }.toString())
+            branchesFile(project.id).writeText(JSONObject().apply { put(resolvedBranch, "") }.toString())
             headFile(project.id).writeText(
                 JSONObject().apply {
-                    put("branch", targetBranch)
+                    put("branch", resolvedBranch)
                     put("remoteUrl", repoUrl.trim())
                     put("lastSyncedRemoteSha", remoteHeadSha)
                 }.toString()
             )
-            commit(project.id, "Clone $owner/$repo ($targetBranch)", authorName)
+            // Initial text-file commit snapshot (ignore if repo contains only binary files)
+            runCatching { commit(project.id, "Clone $owner/$repo ($resolvedBranch)", authorName) }
 
-            Result.success(project.id)
+            onProgress(
+                CloneProgressUpdate(
+                    stage = CloneStage.COMPLETED,
+                    stageLabel = "Cloned $extractedCount files!",
+                    percent = 100,
+                    indeterminate = false,
+                    extractedFiles = extractedCount,
+                    totalFiles = extractedCount
+                )
+            )
+
+            Result.success(
+                CloneResult(
+                    projectId = project.id,
+                    repoName = repo,
+                    branch = resolvedBranch,
+                    fileCount = extractedCount
+                )
+            )
+        } catch (ce: CancellationException) {
+            createdProjectId?.let { runCatching { fileRepo.deleteProject(it) } }
+            throw ce
         } catch (e: Exception) {
+            createdProjectId?.let { runCatching { fileRepo.deleteProject(it) } }
             Result.failure(e)
+        } finally {
+            runCatching { tempZip?.delete() }
         }
     }
 
@@ -466,6 +622,7 @@ class GitEngine(
         authorName: String,
         fastForwardOnly: Boolean = false
     ): Result<GitRepoState> = withContext(Dispatchers.IO) {
+        var tempZip: File? = null
         try {
             val state = loadRepoState(projectId)
             val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl)
@@ -479,34 +636,40 @@ class GitEngine(
                 )
             }
 
-            val remoteHeadSha = apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
-            val treeUrl = "https://api.github.com/repos/$owner/$repo/git/trees/$branch?recursive=1"
-            val treeJson = executeGitHubGet(treeUrl, token)
-                ?: return@withContext Result.failure(IllegalStateException("Failed to reach GitHub remote ($owner/$repo:$branch)"))
+            val remoteHeadSha = runCatching {
+                apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
+            }.getOrDefault("")
 
-            val treeArray = treeJson.optJSONArray("tree") ?: JSONArray()
-            val remoteFiles = linkedMapOf<String, String>()
-            var updated = 0
-            for (i in 0 until treeArray.length()) {
-                val item = treeArray.getJSONObject(i)
-                if (item.optString("type") != "blob") continue
-                val path = item.optString("path")
-                if (item.optLong("size", 0) > 350_000 || isLikelyBinary(path)) continue
-                if (updated >= 65) break
-                val raw = fetchGitHubFileContent(owner, repo, branch, path, token)
-                if (raw != null) {
-                    remoteFiles[path] = raw
-                    updated++
-                }
-            }
+            val cacheDir = fileRepo.getTempCacheDir()
+            tempZip = File.createTempFile("pull_${repo.take(24)}_", ".zip", cacheDir)
+            downloadGitHubArchiveWithFallback(
+                owner = owner,
+                repo = repo,
+                preferredBranch = branch,
+                allowMasterFallback = false,
+                token = token,
+                destFile = tempZip,
+                onDownloadProgress = { _, _ -> }
+            )
+
+            val projectDir = fileRepo.getProjectDir(projectId)
+            val extractedPaths = LinkedHashSet<String>()
+            val updated = extractGitHubZipArchive(
+                zipFile = tempZip,
+                targetDir = projectDir,
+                checkActive = {},
+                onFileProgress = { _, _, relPath -> extractedPaths.add(relPath) }
+            )
 
             if (fastForwardOnly) {
-                applySnapshotToWorkingTree(projectId, remoteFiles)
-            } else {
-                for ((path, content) in remoteFiles) {
-                    fileRepo.writeFile(projectId, path, content)
+                val currentFiles = fileRepo.listAllRelativeFiles(projectId)
+                for (existing in currentFiles) {
+                    if (existing !in extractedPaths) {
+                        fileRepo.deleteFileOrFolder(projectId, existing)
+                    }
                 }
             }
+
             if (remoteHeadSha.isNotBlank()) saveLastSyncedSha(projectId, remoteHeadSha)
 
             val next = loadRepoState(projectId)
@@ -520,6 +683,8 @@ class GitEngine(
             }
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            runCatching { tempZip?.delete() }
         }
     }
 
@@ -540,7 +705,8 @@ class GitEngine(
             val branch = state.currentBranch
 
             val files = fileRepo.listAllRelativeFiles(projectId)
-                .take(75)
+                .filter { isTextTrackedFile(projectId, it) }
+                .take(150)
                 .associateWith { fileRepo.readFile(projectId, it) }
 
             val pushResult = apiClient.pushTreeAtomic(
@@ -563,6 +729,157 @@ class GitEngine(
         }
     }
 
+    private suspend fun downloadGitHubArchiveWithFallback(
+        owner: String,
+        repo: String,
+        preferredBranch: String,
+        allowMasterFallback: Boolean,
+        token: String,
+        destFile: File,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): String {
+        val branchesToTry = buildList {
+            add(preferredBranch)
+            if (allowMasterFallback && !preferredBranch.equals("master", ignoreCase = true)) {
+                add("master")
+            }
+        }
+
+        var lastError: Exception? = null
+        for (branchCandidate in branchesToTry) {
+            currentCoroutineContext().ensureActive()
+            try {
+                downloadGitHubZipball(
+                    owner = owner,
+                    repo = repo,
+                    branch = branchCandidate,
+                    token = token,
+                    destFile = destFile,
+                    onDownloadProgress = onDownloadProgress
+                )
+                return branchCandidate
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Unable to download repository archive for $owner/$repo")
+    }
+
+    private suspend fun downloadGitHubZipball(
+        owner: String,
+        repo: String,
+        branch: String,
+        token: String,
+        destFile: File,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        val encodedBranch = URLEncoder.encode(branch, "UTF-8").replace("%2F", "/")
+        val cleanToken = token.trim()
+
+        if (cleanToken.isNotEmpty()) {
+            // Authenticated path supports both private and public repositories.
+            // Resolve 302 Location without forwarding the GitHub Authorization header to codeload.github.com.
+            val apiUrl = "https://api.github.com/repos/$owner/$repo/zipball/$encodedBranch"
+            val initReq = Request.Builder()
+                .url(apiUrl)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "RonIDE-Android")
+                .header("Authorization", "Bearer $cleanToken")
+                .get()
+                .build()
+
+            noRedirectClient.newCall(initReq).execute().use { resp ->
+                when (resp.code) {
+                    in 300..399 -> {
+                        val location = resp.header("Location")
+                            ?: error("GitHub archive redirect missing Location header")
+                        streamUrlToFile(location, destFile, onDownloadProgress)
+                    }
+                    in 200..299 -> {
+                        val body = resp.body ?: error("Empty archive response from GitHub")
+                        streamBodyToFile(body.byteStream(), body.contentLength(), destFile, onDownloadProgress)
+                    }
+                    401, 403 -> error("Authentication failed (HTTP ${resp.code}). Check your GitHub account token permissions.")
+                    404 -> error("Repository or branch '$branch' not found ($owner/$repo).")
+                    else -> error("GitHub archive download failed (HTTP ${resp.code}).")
+                }
+            }
+        } else {
+            // Unauthenticated public path: codeload.github.com has no REST API rate limit!
+            val candidates = listOf(
+                "https://codeload.github.com/$owner/$repo/zip/refs/heads/$encodedBranch",
+                "https://codeload.github.com/$owner/$repo/zip/$encodedBranch"
+            )
+            var lastCode = 0
+            for (url in candidates) {
+                currentCoroutineContext().ensureActive()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "RonIDE-Android")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    lastCode = resp.code
+                    if (resp.isSuccessful) {
+                        val body = resp.body ?: error("Empty archive response")
+                        streamBodyToFile(body.byteStream(), body.contentLength(), destFile, onDownloadProgress)
+                        return
+                    }
+                }
+            }
+            if (lastCode == 404) {
+                error("Repository or branch '$branch' not found ($owner/$repo). If this is a private repository, sign in to your GitHub account or provide a token.")
+            } else {
+                error("Failed to download $owner/$repo ($branch) (HTTP $lastCode).")
+            }
+        }
+    }
+
+    private suspend fun streamUrlToFile(
+        url: String,
+        destFile: File,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "RonIDE-Android")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                error("Archive download failed (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: error("Empty archive stream")
+            streamBodyToFile(body.byteStream(), body.contentLength(), destFile, onDownloadProgress)
+        }
+    }
+
+    private suspend fun streamBodyToFile(
+        inputStream: java.io.InputStream,
+        contentLength: Long,
+        destFile: File,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        val buffer = ByteArray(16 * 1024)
+        var downloaded = 0L
+        BufferedInputStream(inputStream, 32 * 1024).use { input ->
+            BufferedOutputStream(FileOutputStream(destFile), 32 * 1024).use { output ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    downloaded += read
+                    onDownloadProgress(downloaded, contentLength)
+                }
+                output.flush()
+            }
+        }
+    }
+
     private fun fetchGitHubDefaultBranch(owner: String, repo: String, token: String): String? {
         val json = executeGitHubGet("https://api.github.com/repos/$owner/$repo", token) ?: return null
         return json.optString("default_branch", "main").ifBlank { "main" }
@@ -581,20 +898,22 @@ class GitEngine(
         }
     }
 
-    private fun fetchGitHubFileContent(owner: String, repo: String, branch: String, path: String, token: String): String? {
-        val rawUrl = "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
-        val builder = Request.Builder()
-            .url(rawUrl)
-            .header("User-Agent", "RonIDE-Android")
-        if (token.isNotBlank()) builder.header("Authorization", "Bearer ${token.trim()}")
-        return httpClient.newCall(builder.build()).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
-        }
-    }
-
     private fun isLikelyBinary(path: String): Boolean {
         val ext = path.substringAfterLast('.', "").lowercase()
-        return ext in setOf("png", "jpg", "jpeg", "gif", "webp", "ico", "woff", "woff2", "ttf", "otf", "mp4", "mp3", "pdf", "zip", "jar", "apk")
+        return ext in setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "heic", "avif",
+            "woff", "woff2", "ttf", "otf", "eot",
+            "mp4", "mkv", "webm", "mov", "avi", "mp3", "wav", "ogg", "flac", "m4a",
+            "pdf", "zip", "tar", "gz", "7z", "rar", "bz2", "xz",
+            "jar", "apk", "aab", "so", "dll", "exe", "bin", "class", "dex", "o", "a",
+            "db", "sqlite", "sqlite3", "keystore", "jks", "p12", "wasm"
+        )
+    }
+
+    private fun isTextTrackedFile(projectId: String, relativePath: String): Boolean {
+        if (isLikelyBinary(relativePath)) return false
+        val file = fileRepo.resolveProjectFile(projectId, relativePath) ?: return false
+        return file.isFile && file.length() <= MAX_TRACKED_TEXT_BYTES
     }
 
     private suspend fun computeChanges(
@@ -604,6 +923,7 @@ class GitEngine(
     ): List<GitFileChange> {
         val headSnapshot = readSnapshotMap(projectId, headCommitHash)
         val workingFiles = fileRepo.listAllRelativeFiles(projectId)
+            .filter { isTextTrackedFile(projectId, it) }
         val workingMap = workingFiles.associateWith { fileRepo.readFile(projectId, it) }
 
         val allPaths = (headSnapshot.keys + workingMap.keys).sorted()
@@ -623,6 +943,7 @@ class GitEngine(
 
     private suspend fun applySnapshotToWorkingTree(projectId: String, targetFiles: Map<String, String>) {
         val currentFiles = fileRepo.listAllRelativeFiles(projectId)
+            .filter { isTextTrackedFile(projectId, it) }
         for (existing in currentFiles) {
             if (existing !in targetFiles) fileRepo.deleteFileOrFolder(projectId, existing)
         }
@@ -745,6 +1066,86 @@ class GitEngine(
     }
 
     companion object {
+        private const val MAX_TRACKED_TEXT_BYTES = 512_000L
+
+        /**
+         * Extracts all files (source + binary, no file-count limit) from a GitHub zipball archive
+         * into [targetDir], stripping the common single root folder GitHub wraps zipballs in,
+         * enforcing Zip Slip canonical-path validation, and reporting exact file progress.
+         */
+        fun extractGitHubZipArchive(
+            zipFile: File,
+            targetDir: File,
+            checkActive: () -> Unit = {},
+            onFileProgress: (extracted: Int, total: Int, relativePath: String) -> Unit = { _, _, _ -> }
+        ): Int {
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val canonicalRoot = targetDir.canonicalPath
+            val canonicalRootWithSep = if (canonicalRoot.endsWith(File.separator)) canonicalRoot else "$canonicalRoot${File.separator}"
+
+            ZipFile(zipFile).use { zip ->
+                val allEntries = zip.entries().asSequence().toList()
+                val fileEntries = allEntries.filter { entry ->
+                    if (entry.isDirectory) return@filter false
+                    val norm = entry.name.replace('\\', '/').trimStart('/')
+                    norm.isNotEmpty() && !norm.startsWith("__MACOSX/")
+                }
+                if (fileEntries.isEmpty()) return 0
+
+                // GitHub zipballs always wrap all files inside a single root folder: "<owner>-<repo>-<sha>/..."
+                val topSegments = fileEntries
+                    .map { it.name.replace('\\', '/').trimStart('/').substringBefore('/', "") }
+                    .toSet()
+                val stripPrefix = if (topSegments.size == 1 && topSegments.first().isNotEmpty() &&
+                    fileEntries.all { it.name.replace('\\', '/').trimStart('/').contains('/') }
+                ) {
+                    topSegments.first() + "/"
+                } else {
+                    ""
+                }
+
+                val validEntries = fileEntries.mapNotNull { entry ->
+                    val raw = entry.name.replace('\\', '/').trimStart('/')
+                    val stripped = if (stripPrefix.isNotEmpty() && raw.startsWith(stripPrefix)) {
+                        raw.removePrefix(stripPrefix)
+                    } else raw
+                    // Reject any traversal segment ("..") or internal .git/ metadata inside archive
+                    val segments = stripped.split('/').filter { it.isNotEmpty() && it != "." }
+                    if (segments.isEmpty() || segments.any { it == ".." }) return@mapNotNull null
+                    if (segments.first() == ".git" || segments.first() == ProjectFileRepository.GIT_DIR) return@mapNotNull null
+                    val cleanRel = segments.joinToString("/")
+                    entry to cleanRel
+                }
+
+                val totalFiles = validEntries.size
+                if (totalFiles == 0) return 0
+
+                val buffer = ByteArray(16 * 1024)
+                var extracted = 0
+                for ((entry, cleanRel) in validEntries) {
+                    checkActive()
+                    val outFile = File(targetDir, cleanRel)
+                    val outCanonical = outFile.canonicalPath
+                    if (!outCanonical.startsWith(canonicalRootWithSep)) {
+                        continue
+                    }
+                    outFile.parentFile?.mkdirs()
+                    zip.getInputStream(entry).use { input ->
+                        BufferedOutputStream(FileOutputStream(outFile), 16 * 1024).use { output ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                    extracted++
+                    onFileProgress(extracted, totalFiles, cleanRel)
+                }
+                return extracted
+            }
+        }
+
         fun computeLineDiff(oldText: String, newText: String): List<DiffLine> {
             val oldLines = if (oldText.isEmpty()) emptyList() else oldText.lines()
             val newLines = if (newText.isEmpty()) emptyList() else newText.lines()

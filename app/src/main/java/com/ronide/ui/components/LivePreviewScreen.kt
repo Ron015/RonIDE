@@ -105,7 +105,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private const val LOCAL_HOST = "spck.local"
+private const val LOCAL_HOST = "ronide.local"
 
 private const val MOBILE_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -120,7 +120,7 @@ private data class ViewportEmulationSpec(
     val initialScalePercent: Int = 0
 )
 
-private class SpckConsoleBridge(
+private class RonConsoleBridge(
     private val onLog: (ConsoleLevel, String) -> Unit
 ) {
     @JavascriptInterface
@@ -906,10 +906,10 @@ private fun PreviewWebViewHost(
                 setInitialScale(initialScalePercent)
 
                 addJavascriptInterface(
-                    SpckConsoleBridge { lvl, msg ->
+                    RonConsoleBridge { lvl, msg ->
                         post { onAppendLog(lvl, msg) }
                     },
-                    "SpckBridge"
+                    "RonBridge"
                 )
 
                 webChromeClient = object : WebChromeClient() {
@@ -1156,13 +1156,13 @@ private fun wrapSvgAsHtml(title: String, svgSource: String): String = """
 
 private val CONSOLE_HOOK_JS = """
 (function() {
-  if (window.__spckHooked) return;
-  window.__spckHooked = true;
+  if (window.__ronideHooked) return;
+  window.__ronideHooked = true;
   window.addEventListener('error', function(e) {
-    if (window.SpckBridge) SpckBridge.postLog('ERROR', e.message + ' (Ln ' + e.lineno + ')');
+    if (window.RonBridge) RonBridge.postLog('ERROR', e.message + ' (Ln ' + e.lineno + ')');
   });
   window.addEventListener('unhandledrejection', function(e) {
-    if (window.SpckBridge) SpckBridge.postLog('ERROR', 'Unhandled Promise: ' + String(e.reason));
+    if (window.RonBridge) RonBridge.postLog('ERROR', 'Unhandled Promise: ' + String(e.reason));
   });
 })();
 """.trimIndent()

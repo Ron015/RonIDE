@@ -164,6 +164,7 @@ fun DrawerWorkspace(
     onGitSetRemote: (String) -> Unit,
     onGitCreateGitHubRepo: (String, String, Boolean, Boolean) -> Unit,
     onGitAddGitHubAccount: (String, String) -> Unit,
+    onGitSelectGitHubAccount: (String) -> Unit,
     onGitRefreshMyRepos: () -> Unit,
     onGitPull: (Boolean) -> Unit,
     onGitPush: (String, Boolean) -> Unit,
@@ -467,11 +468,16 @@ fun DrawerWorkspace(
 
     if (showCloneDialog) {
         CloneRepoDialog(
+            gitHubHub = state.gitHubHub,
             onDismiss = { showCloneDialog = false },
             onClone = { url, branch, token ->
                 onCloneRepo(url, branch, token)
                 showCloneDialog = false
-            }
+            },
+            onSelectAccount = onGitSelectGitHubAccount,
+            onRefreshRepos = onGitRefreshMyRepos,
+            onAddAccount = onGitAddGitHubAccount,
+            onOpenGitHubHub = onOpenGitHubHub
         )
     }
 
@@ -1174,57 +1180,6 @@ fun CreateProjectDialog(
                 onClick = { onCreate(name.ifBlank { selected.title }, selected) },
                 modifier = Modifier.testTag("create_project_confirm_btn")
             ) { Text("Create") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-fun CloneRepoDialog(
-    onDismiss: () -> Unit,
-    onClone: (String, String, String) -> Unit
-) {
-    var repoUrl by remember { mutableStateOf("") }
-    var branch by remember { mutableStateOf("") }
-    var token by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Clone GitHub Repository") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = repoUrl,
-                    onValueChange = { repoUrl = it },
-                    label = { Text("Repository URL") },
-                    placeholder = { Text("https://github.com/owner/repo") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("clone_url_input")
-                )
-                OutlinedTextField(
-                    value = branch,
-                    onValueChange = { branch = it },
-                    label = { Text("Branch (optional)") },
-                    placeholder = { Text("main") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    label = { Text("Personal Access Token (private repos)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { if (repoUrl.isNotBlank()) onClone(repoUrl, branch, token) },
-                modifier = Modifier.testTag("clone_confirm_btn")
-            ) { Text("Clone") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
