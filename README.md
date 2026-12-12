@@ -168,10 +168,13 @@ RonIDE/
 
 1. Open the [**Latest Release**](https://github.com/Ron015/RonIDE/releases/latest) page on GitHub.
 2. Download the APK matching your device architecture (recommended: `arm64-v8a` for modern Android phones, or `universal` if unsure).
-3. Install the APK and launch **RonIDE** — first-time setup automatically unpacks the embedded Linux bootstrap environment.
-4. *(Optional)* Open **About & Credits** anytime inside the app to check for future updates automatically.
+3. Tap the downloaded APK to install. If **Google Play Protect** shows *"This app was built for an older version of Android"*, tap **More details → Install anyway**.
+4. Launch **RonIDE** — first-time setup automatically unpacks the embedded Linux bootstrap environment.
+5. *(Optional)* Open **About & Credits** anytime inside the app to check for future updates automatically.
 
-> **Note on Android Runtime Compatibility:** RonIDE intentionally targets `targetSdk = 28` with `applicationId = "com.termux"` so Android's W^X SELinux policy allows executing native Linux binaries (`bash`, `apt`, `dpkg`, `python3`, `clang`, `Xvnc`, etc.) directly inside the app prefix, just like official Termux.
+> [!NOTE]
+> **Why does Google Play Protect say "built for an older version of Android"?**
+> Just like official [Termux](https://github.com/termux/termux-app) on GitHub and F-Droid, RonIDE intentionally targets **Android 9 (`targetSdk = 28`)** with `applicationId = "com.termux"`. Starting on Android 10 (API 29+), Android enforces a W^X SELinux restriction that blocks apps targeting newer SDK versions from executing native Linux binaries (`bash`, `apt`, `dpkg`, `python3`, `clang`, `Xvnc`, etc.) stored in app data. Keeping `targetSdk = 28` is required for the full embedded Linux environment to work; the Play Protect popup is a standard older-API notice, not a malware detection.
 
 ---
 
