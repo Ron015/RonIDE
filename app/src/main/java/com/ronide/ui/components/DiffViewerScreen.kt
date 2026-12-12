@@ -421,6 +421,129 @@ fun RevisionDiffViewerScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FileCompareScreen(
+    leftPath: String,
+    leftContent: String,
+    rightPath: String,
+    rightContent: String,
+    settings: EditorSettings,
+    onOpenFile: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    BackHandler(onBack = onBack)
+    val palette = LocalSyntaxPalette.current
+    var swapped by remember { mutableStateOf(false) }
+    var onlyChanges by remember { mutableStateOf(false) }
+
+    val basePath = if (swapped) rightPath else leftPath
+    val baseContent = if (swapped) rightContent else leftContent
+    val comparePath = if (swapped) leftPath else rightPath
+    val compareContent = if (swapped) leftContent else rightContent
+
+    val allDiffLines = remember(baseContent, compareContent) {
+        GitEngine.computeLineDiff(baseContent, compareContent)
+    }
+    val visibleDiffLines = remember(allDiffLines, onlyChanges) {
+        if (onlyChanges) allDiffLines.filter { it.type == DiffLineType.ADDED || it.type == DiffLineType.REMOVED } else allDiffLines
+    }
+    val addedCount = remember(allDiffLines) { allDiffLines.count { it.type == DiffLineType.ADDED } }
+    val removedCount = remember(allDiffLines) { allDiffLines.count { it.type == DiffLineType.REMOVED } }
+    val isIdentical = addedCount == 0 && removedCount == 0
+
+    Scaffold(
+        containerColor = palette.editorBg,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = palette.surfaceChrome,
+                    titleContentColor = palette.textPrimary
+                ),
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
+                    }
+                },
+                title = {
+                    Column {
+                        Text(
+                            text = "${basePath.substringAfterLast('/')}  vs  ${comparePath.substringAfterLast('/')}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("+$addedCount", style = MaterialTheme.typography.labelSmall, color = palette.diffAddText, fontWeight = FontWeight.Bold)
+                            Text("-$removedCount", style = MaterialTheme.typography.labelSmall, color = palette.diffRemoveText, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (isIdentical) "Identical files" else "${addedCount + removedCount} changed lines",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accent
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { swapped = !swapped }) {
+                        Text("Swap", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surfaceElevated)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "A (-): $basePath",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.diffRemoveText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "B (+): $comparePath",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.diffAddText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(onClick = { onlyChanges = !onlyChanges }) {
+                    Text(
+                        text = if (onlyChanges) "Show All" else "Only Diff",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                TextButton(onClick = { onOpenFile(comparePath) }) {
+                    Text("Open B", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                }
+            }
+            HorizontalDivider(color = palette.borderSubtle)
+            if (isIdentical) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Both files have identical contents.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.gutterText
+                    )
+                }
+            } else {
+                UnifiedLineDiffList(diffLines = visibleDiffLines, settings = settings)
+            }
+        }
+    }
+}
+
 @Composable
 private fun UnifiedLineDiffList(
     diffLines: List<DiffLine>,

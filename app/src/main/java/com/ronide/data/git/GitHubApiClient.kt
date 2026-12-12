@@ -8,6 +8,7 @@ import com.ronide.data.model.GitHubMergeMethod
 import com.ronide.data.model.GitHubPatchFile
 import com.ronide.data.model.GitHubPullRequest
 import com.ronide.data.model.GitHubRelease
+import com.ronide.data.model.GitHubReleaseAsset
 import com.ronide.data.model.GitHubRemoteCommit
 import com.ronide.data.model.GitHubRepoItem
 import com.ronide.data.model.GitHubWorkflow
@@ -759,28 +760,15 @@ class GitHubApiClient {
         }
     }
 
-    // GitHub Releases
+    // GitHub Releases (Full Release Management)
     suspend fun listReleases(owner: String, repo: String, token: String): Result<List<GitHubRelease>> = withContext(Dispatchers.IO) {
         runCatching {
-            val res = execute("GET", "https://api.github.com/repos/$owner/$repo/releases?per_page=25", token)
+            val res = execute("GET", "https://api.github.com/repos/$owner/$repo/releases?per_page=30", token)
             if (!res.isSuccess) error(res.errorMessage("Failed to load releases"))
             val arr = JSONArray(res.body)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    add(
-                        GitHubRelease(
-                            id = obj.optLong("id"),
-                            tagName = obj.optString("tag_name", ""),
-                            name = obj.optString("name", "").ifBlank { obj.optString("tag_name", "") },
-                            body = obj.optString("body", "").let { if (it == "null") "" else it },
-                            isPrerelease = obj.optBoolean("prerelease", false),
-                            isDraft = obj.optBoolean("draft", false),
-                            author = obj.optJSONObject("author")?.optString("login", "") ?: "",
-                            publishedAt = obj.optString("published_at", "").take(16).replace("T", " "),
-                            htmlUrl = obj.optString("html_url", "")
-                        )
-                    )
+                    add(parseReleaseJson(arr.getJSONObject(i)))
                 }
             }
         }
@@ -792,6 +780,37 @@ class GitHubApiClient {
         tagName: String,
         name: String,
         body: String,
+        draft: Boolean,
+        prerelease: Boolean,
+        targetBranch: String,
+        generateReleaseNotes: Boolean = false,
+        token: String
+    ): Result<GitHubRelease> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("GitHub account required"))
+        runCatching {
+            val payload = JSONObject().apply {
+                put("tag_name", tagName.trim())
+                put("name", name.trim().ifEmpty { tagName.trim() })
+                put("body", body.trim())
+                put("draft", draft)
+                put("prerelease", prerelease)
+                if (generateReleaseNotes) put("generate_release_notes", true)
+                if (targetBranch.isNotBlank()) put("target_commitish", targetBranch)
+            }
+            val res = execute("POST", "https://api.github.com/repos/$owner/$repo/releases", token, payload.toString())
+            if (!res.isSuccess) error(res.errorMessage("Failed to publish release"))
+            parseReleaseJson(JSONObject(res.body))
+        }
+    }
+
+    suspend fun updateRelease(
+        owner: String,
+        repo: String,
+        releaseId: Long,
+        tagName: String,
+        name: String,
+        body: String,
+        draft: Boolean,
         prerelease: Boolean,
         targetBranch: String,
         token: String
@@ -802,24 +821,140 @@ class GitHubApiClient {
                 put("tag_name", tagName.trim())
                 put("name", name.trim().ifEmpty { tagName.trim() })
                 put("body", body.trim())
+                put("draft", draft)
                 put("prerelease", prerelease)
                 if (targetBranch.isNotBlank()) put("target_commitish", targetBranch)
             }
-            val res = execute("POST", "https://api.github.com/repos/$owner/$repo/releases", token, payload.toString())
-            if (!res.isSuccess) error(res.errorMessage("Failed to publish release"))
-            val obj = JSONObject(res.body)
-            GitHubRelease(
-                id = obj.optLong("id"),
-                tagName = obj.optString("tag_name", tagName),
-                name = obj.optString("name", name),
-                body = obj.optString("body", body),
-                isPrerelease = obj.optBoolean("prerelease", prerelease),
-                isDraft = obj.optBoolean("draft", false),
-                author = obj.optJSONObject("author")?.optString("login", "") ?: "",
-                publishedAt = obj.optString("published_at", "").take(16).replace("T", " "),
-                htmlUrl = obj.optString("html_url", "")
-            )
+            val res = execute("PATCH", "https://api.github.com/repos/$owner/$repo/releases/$releaseId", token, payload.toString())
+            if (!res.isSuccess) error(res.errorMessage("Failed to update release"))
+            parseReleaseJson(JSONObject(res.body))
         }
+    }
+
+    suspend fun deleteRelease(
+        owner: String,
+        repo: String,
+        releaseId: Long,
+        token: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("GitHub account required"))
+        runCatching {
+            val res = execute("DELETE", "https://api.github.com/repos/$owner/$repo/releases/$releaseId", token)
+            if (!res.isSuccess) error(res.errorMessage("Failed to delete release"))
+        }
+    }
+
+    suspend fun generateReleaseNotes(
+        owner: String,
+        repo: String,
+        tagName: String,
+        targetBranch: String,
+        token: String
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("GitHub account required"))
+        runCatching {
+            val payload = JSONObject().apply {
+                put("tag_name", tagName.trim())
+                if (targetBranch.isNotBlank()) put("target_commitish", targetBranch)
+            }
+            val res = execute("POST", "https://api.github.com/repos/$owner/$repo/releases/generate-notes", token, payload.toString())
+            if (!res.isSuccess) error(res.errorMessage("Failed to generate release notes"))
+            val obj = JSONObject(res.body)
+            val generatedName = obj.optString("name", tagName.trim())
+            val generatedBody = obj.optString("body", "")
+            generatedName to generatedBody
+        }
+    }
+
+    suspend fun uploadReleaseAsset(
+        uploadUrlTemplate: String,
+        fileName: String,
+        contentType: String,
+        bytes: ByteArray,
+        token: String
+    ): Result<GitHubReleaseAsset> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("GitHub account required"))
+        runCatching {
+            val baseUploadUrl = uploadUrlTemplate.substringBefore('{').trim()
+            if (baseUploadUrl.isEmpty()) error("Release upload URL is missing")
+            val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+            val fullUrl = "$baseUploadUrl?name=$encodedName"
+            val mediaType = runCatching { contentType.ifBlank { "application/octet-stream" }.toMediaType() }
+                .getOrElse { "application/octet-stream".toMediaType() }
+            val uploadClient = client.newBuilder()
+                .writeTimeout(120, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(fullUrl)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "RonIDE-Android")
+                .header("Authorization", "Bearer ${token.trim()}")
+                .post(bytes.toRequestBody(mediaType))
+                .build()
+            uploadClient.newCall(req).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = runCatching { JSONObject(rawBody).optString("message", "") }.getOrDefault("")
+                    error(apiMsg.ifBlank { "Asset upload failed (HTTP ${response.code})" })
+                }
+                parseReleaseAssetJson(JSONObject(rawBody))
+            }
+        }
+    }
+
+    suspend fun deleteReleaseAsset(
+        owner: String,
+        repo: String,
+        assetId: Long,
+        token: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("GitHub account required"))
+        runCatching {
+            val res = execute("DELETE", "https://api.github.com/repos/$owner/$repo/releases/assets/$assetId", token)
+            if (!res.isSuccess) error(res.errorMessage("Failed to delete asset"))
+        }
+    }
+
+    internal fun parseReleaseJson(obj: JSONObject): GitHubRelease {
+        val assetsArr = obj.optJSONArray("assets")
+        val assets = buildList {
+            if (assetsArr != null) {
+                for (j in 0 until assetsArr.length()) {
+                    add(parseReleaseAssetJson(assetsArr.getJSONObject(j)))
+                }
+            }
+        }
+        val rawPublished = obj.optString("published_at", "").let { if (it == "null") "" else it }
+        val rawCreated = obj.optString("created_at", "").let { if (it == "null") "" else it }
+        return GitHubRelease(
+            id = obj.optLong("id"),
+            tagName = obj.optString("tag_name", ""),
+            name = obj.optString("name", "").let { if (it == "null" || it.isBlank()) obj.optString("tag_name", "") else it },
+            body = obj.optString("body", "").let { if (it == "null") "" else it },
+            isPrerelease = obj.optBoolean("prerelease", false),
+            isDraft = obj.optBoolean("draft", false),
+            author = obj.optJSONObject("author")?.optString("login", "") ?: "",
+            publishedAt = (rawPublished.ifBlank { rawCreated }).take(16).replace("T", " "),
+            htmlUrl = obj.optString("html_url", ""),
+            targetCommitish = obj.optString("target_commitish", ""),
+            uploadUrl = obj.optString("upload_url", ""),
+            createdAt = rawCreated.take(16).replace("T", " "),
+            assets = assets
+        )
+    }
+
+    internal fun parseReleaseAssetJson(assetObj: JSONObject): GitHubReleaseAsset {
+        return GitHubReleaseAsset(
+            id = assetObj.optLong("id"),
+            name = assetObj.optString("name", ""),
+            sizeBytes = assetObj.optLong("size", 0L),
+            downloadCount = assetObj.optInt("download_count", 0),
+            contentType = assetObj.optString("content_type", "application/octet-stream"),
+            downloadUrl = assetObj.optString("browser_download_url", ""),
+            updatedAt = assetObj.optString("updated_at", "").take(16).replace("T", " ")
+        )
     }
 
     // GitHub Gists

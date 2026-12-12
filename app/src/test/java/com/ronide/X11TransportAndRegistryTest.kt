@@ -245,4 +245,102 @@ class X11TransportAndRegistryTest {
             escapedFile.delete()
         }
     }
+
+    @Test
+    fun languageDetectionCoversAllDeveloperFileTypes() {
+        assertEquals(CodeLanguage.MARKDOWN, CodeLanguage.fromFileName("README.md"))
+        assertEquals(CodeLanguage.MARKDOWN, CodeLanguage.fromFileName("CHANGELOG.mdx"))
+        assertEquals(CodeLanguage.KOTLIN, CodeLanguage.fromFileName("MainActivity.kt"))
+        assertEquals(CodeLanguage.KOTLIN, CodeLanguage.fromFileName("build.gradle.kts"))
+        assertEquals(CodeLanguage.GROOVY, CodeLanguage.fromFileName("build.gradle"))
+        assertEquals(CodeLanguage.CMAKE, CodeLanguage.fromFileName("CMakeLists.txt"))
+        assertEquals(CodeLanguage.PROTO, CodeLanguage.fromFileName("service.proto"))
+        assertEquals(CodeLanguage.TERRAFORM, CodeLanguage.fromFileName("main.tf"))
+        assertEquals(CodeLanguage.BATCH, CodeLanguage.fromFileName("build.bat"))
+        assertEquals(CodeLanguage.TEX, CodeLanguage.fromFileName("paper.tex"))
+        assertEquals(CodeLanguage.CSV, CodeLanguage.fromFileName("dataset.csv"))
+        assertEquals(CodeLanguage.INI, CodeLanguage.fromFileName("gradle.properties"))
+        assertEquals(CodeLanguage.INI, CodeLanguage.fromFileName(".gitignore"))
+        assertEquals(CodeLanguage.SHELL, CodeLanguage.fromFileName("gradlew"))
+        assertEquals(CodeLanguage.ASM, CodeLanguage.fromFileName("boot.asm"))
+        assertEquals(CodeLanguage.ZIG, CodeLanguage.fromFileName("main.zig"))
+        assertEquals(CodeLanguage.HASKELL, CodeLanguage.fromFileName("Main.hs"))
+        assertEquals(CodeLanguage.CLOJURE, CodeLanguage.fromFileName("core.clj"))
+        assertEquals(CodeLanguage.PERL, CodeLanguage.fromFileName("script.pl"))
+        assertEquals(CodeLanguage.OBJC, CodeLanguage.fromFileName("AppDelegate.mm"))
+    }
+
+    @Test
+    fun syntaxHighlighterHighlightsMarkdownKotlinAndLargeFiles() {
+        val palette = com.ronide.ui.theme.IdeThemes.get(com.ronide.data.model.EditorThemeId.SPCK_DARK).syntax
+
+        val mdSample = """
+            # RonIDE Release Notes
+            > Built with **Jetpack Compose** and *Kotlin* (`1.0.21`)
+
+            - [x] Full syntax highlighting for [Markdown](https://github.com/Ron015/RonIDE)
+            - 1. Nested <b>HTML</b> support
+
+            ```kotlin
+            @Composable
+            fun Greeting(name: String) {
+                val msg = "Hello ${'$'}name!"
+                println(msg)
+            }
+            ```
+        """.trimIndent()
+        val mdHighlighted = com.ronide.editor.SyntaxHighlighter.highlight(mdSample, CodeLanguage.MARKDOWN, palette)
+        assertTrue("Markdown should produce rich syntax spans", mdHighlighted.spanStyles.size >= 12)
+        assertTrue(
+            "Markdown heading or bold should carry Bold fontWeight",
+            mdHighlighted.spanStyles.any { it.item.fontWeight == androidx.compose.ui.text.font.FontWeight.Bold }
+        )
+
+        val kotlinChunk = """
+            @Suppress("Unused")
+            class Demo(val count: Int) {
+                // Single-line comment
+                val multi = ""${'"'}Hello ${'$'}count""${'"'}
+                fun compute(): Int = if (count > 0) count * 2 else 0
+            }
+        """.trimIndent() + "\n"
+        // Build a >25,000-char Kotlin file to verify large files still get syntax highlighting
+        val largeKotlin = kotlinChunk.repeat(180)
+        assertTrue(largeKotlin.length > 25_000)
+        val ktHighlighted = com.ronide.editor.SyntaxHighlighter.highlight(largeKotlin, CodeLanguage.KOTLIN, palette)
+        assertTrue("Large Kotlin files (>25KB) must still produce syntax spans", ktHighlighted.spanStyles.size >= 100)
+
+        val pyHighlighted = com.ronide.editor.SyntaxHighlighter.highlight(
+            "def fib(n):\n    # compute\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
+            CodeLanguage.PYTHON,
+            palette
+        )
+        assertTrue("Python should produce syntax spans", pyHighlighted.spanStyles.size >= 5)
+
+        val texHighlighted = com.ronide.editor.SyntaxHighlighter.highlight(
+            "\\section{Intro}\n% comment\n${'$'}E = mc^2${'$'}\n",
+            CodeLanguage.TEX,
+            palette
+        )
+        assertTrue("TeX should produce syntax spans", texHighlighted.spanStyles.size >= 3)
+
+        val csvHighlighted = com.ronide.editor.SyntaxHighlighter.highlight(
+            "name,score,active\nRon,99,true\n",
+            CodeLanguage.CSV,
+            palette
+        )
+        assertTrue("CSV should produce syntax spans", csvHighlighted.spanStyles.size >= 4)
+    }
+
+    @Test
+    fun fileCompareLineDiffComputesAdditionsAndRemovals() {
+        val diff = com.ronide.data.git.GitEngine.computeLineDiff(
+            oldText = "line1\noldLine\nline3",
+            newText = "line1\nnewLine\nline3\nline4"
+        )
+        assertTrue(diff.any { it.type == com.ronide.data.model.DiffLineType.REMOVED && it.content == "oldLine" })
+        assertTrue(diff.any { it.type == com.ronide.data.model.DiffLineType.ADDED && it.content == "newLine" })
+        assertTrue(diff.any { it.type == com.ronide.data.model.DiffLineType.ADDED && it.content == "line4" })
+    }
 }
+

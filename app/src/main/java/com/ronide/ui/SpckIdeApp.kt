@@ -95,6 +95,7 @@ import com.ronide.ui.components.CreditsScreen
 import com.ronide.ui.components.DeviceFolderPickerDialog
 import com.ronide.ui.components.DiffViewerScreen
 import com.ronide.ui.components.DrawerWorkspace
+import com.ronide.ui.components.FileCompareScreen
 import com.ronide.ui.components.FirstTimeSetupScreen
 import com.ronide.ui.components.FlatLoadingBar
 import com.ronide.ui.components.FullScreenTermuxScreen
@@ -806,6 +807,11 @@ private fun TabsBarSection(
         activeTabPath = slice.activeTabPath,
         onSelectTab = viewModel::selectTab,
         onCloseTab = viewModel::closeTab,
+        onCloseOtherTabs = viewModel::closeOtherTabs,
+        onCloseTabsToRight = viewModel::closeTabsToRight,
+        onCloseTabsToLeft = viewModel::closeTabsToLeft,
+        onCloseSavedTabs = viewModel::closeSavedTabs,
+        onCloseAllTabs = viewModel::closeAllTabs,
         onNewFileClick = onNewFileClick
     )
 }
@@ -929,8 +935,13 @@ private fun DrawerSection(
             globalReplaceQuery = s.globalReplaceQuery,
             globalSearchCaseSensitive = s.globalSearchCaseSensitive,
             globalSearchRegex = s.globalSearchRegex,
+            globalSearchWholeWord = s.globalSearchWholeWord,
+            globalSearchIncludeGlob = s.globalSearchIncludeGlob,
+            globalSearchExcludeGlob = s.globalSearchExcludeGlob,
+            globalReplacePreserveCase = s.globalReplacePreserveCase,
             globalSearchResults = s.globalSearchResults,
-            hasAppUpdate = s.appUpdateState is com.ronide.data.update.UpdateCheckState.UpdateAvailable
+            hasAppUpdate = s.appUpdateState is com.ronide.data.update.UpdateCheckState.UpdateAvailable,
+            fileClipboard = s.fileClipboard
         )
     }
     val drawerSnapshot by viewModel.drawerSnapshotFlow.collectAsStateWithLifecycle(initialValue = initialSnapshot)
@@ -939,6 +950,8 @@ private fun DrawerSection(
         state = drawerSnapshot,
         onSelectDrawerTab = viewModel::selectDrawerTab,
         onToggleFolder = viewModel::toggleFolderExpanded,
+        onCollapseAllFolders = viewModel::collapseAllFolders,
+        onRefreshFileTree = viewModel::refreshFileTree,
         onOpenFile = { path, line ->
             viewModel.openFile(path, line)
             if (!usePermanentSidebar) onCloseDrawer()
@@ -951,6 +964,20 @@ private fun DrawerSection(
         onRenameNode = viewModel::renameFileOrFolder,
         onDuplicateFile = viewModel::duplicateFile,
         onDeleteNode = viewModel::deleteFileOrFolder,
+        onBatchDeletePaths = viewModel::batchDeletePaths,
+        onCopyFilePaths = viewModel::copyFilePaths,
+        onCutFilePaths = viewModel::cutFilePaths,
+        onClearFileClipboard = viewModel::clearFileClipboard,
+        onPasteClipboardTo = viewModel::pasteFileClipboardTo,
+        onCopyFilePathsTo = viewModel::copyFilePathsTo,
+        onMoveFilePathsTo = viewModel::moveFilePathsTo,
+        onZipItems = viewModel::zipFileItems,
+        onUnzipArchive = viewModel::unzipProjectArchive,
+        onCompareFiles = { left, right ->
+            if (!usePermanentSidebar) onCloseDrawer()
+            viewModel.compareTwoFiles(left, right)
+        },
+        onLoadFileProperties = viewModel::loadFileProperties,
         onPreviewFile = {
             if (!usePermanentSidebar) onCloseDrawer()
             viewModel.launchPreview(it)
@@ -974,6 +1001,10 @@ private fun DrawerSection(
         },
         onGlobalSearchUpdate = viewModel::updateGlobalSearch,
         onGlobalReplaceAll = viewModel::runGlobalReplace,
+        onSelectSearchMatch = { match ->
+            viewModel.openSearchMatch(match)
+            if (!usePermanentSidebar) onCloseDrawer()
+        },
         onGitInit = viewModel::gitInitRepo,
         onGitRefresh = viewModel::refreshGit,
         onGitToggleStage = viewModel::gitToggleStage,
@@ -1050,6 +1081,10 @@ private fun DrawerSection(
         onOpenGitHubHub = {
             if (!usePermanentSidebar) onCloseDrawer()
             viewModel.openGitHubHub()
+        },
+        onOpenGitHubReleases = {
+            if (!usePermanentSidebar) onCloseDrawer()
+            viewModel.openGitHubReleases()
         },
         onOpenLocalHistory = {
             if (!usePermanentSidebar) onCloseDrawer()
@@ -1129,6 +1164,18 @@ private fun ActiveOverlayScreen(
                 onBack = viewModel::closeOverlay,
                 onToggleStage = { viewModel.gitToggleStage(overlay.change.relativePath) },
                 onDiscard = { viewModel.gitDiscardChange(overlay.change) }
+            )
+        }
+
+        is WorkspaceOverlay.FileCompare -> {
+            FileCompareScreen(
+                leftPath = overlay.leftPath,
+                leftContent = overlay.leftContent,
+                rightPath = overlay.rightPath,
+                rightContent = overlay.rightContent,
+                settings = state.settings,
+                onOpenFile = { path -> viewModel.openFile(path) },
+                onBack = viewModel::closeOverlay
             )
         }
 
@@ -1236,6 +1283,12 @@ private fun ActiveOverlayScreen(
                 onToggleIssueState = viewModel::toggleIssueState,
                 onCommentIssue = viewModel::commentOnIssue,
                 onCreateRelease = viewModel::createRelease,
+                onUpdateRelease = viewModel::updateRelease,
+                onPublishDraftRelease = viewModel::publishDraftRelease,
+                onDeleteRelease = viewModel::deleteRelease,
+                onGenerateReleaseNotes = viewModel::generateReleaseNotes,
+                onUploadReleaseAsset = viewModel::uploadReleaseAsset,
+                onDeleteReleaseAsset = viewModel::deleteReleaseAsset,
                 onPublishActiveFileAsGist = viewModel::publishActiveFileAsGist
             )
         }

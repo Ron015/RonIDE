@@ -2,6 +2,7 @@ package com.ronide.ui.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -24,12 +25,16 @@ import com.ronide.data.model.DiagnosticIssue
 import com.ronide.data.model.DrawerTab
 import com.ronide.data.model.EditorSettings
 import com.ronide.data.model.EditorThemeId
+import com.ronide.data.model.FileClipboardMode
+import com.ronide.data.model.FileClipboardState
 import com.ronide.data.model.FileNode
+import com.ronide.data.model.FilePropertiesInfo
 import com.ronide.data.model.GitCommit
 import com.ronide.data.model.GitFileChange
 import com.ronide.data.model.GitHubIssue
 import com.ronide.data.model.GitHubMergeMethod
 import com.ronide.data.model.GitHubPullRequest
+import com.ronide.data.model.GitHubRelease
 import com.ronide.data.model.GitHubRemoteCommit
 import com.ronide.data.model.GitHubWorkflowRun
 import com.ronide.data.model.GitRepoState
@@ -143,7 +148,12 @@ data class IdeUiState(
     val globalReplaceQuery: String = "",
     val globalSearchCaseSensitive: Boolean = false,
     val globalSearchRegex: Boolean = false,
+    val globalSearchWholeWord: Boolean = false,
+    val globalSearchIncludeGlob: String = "",
+    val globalSearchExcludeGlob: String = "",
+    val globalReplacePreserveCase: Boolean = false,
     val globalSearchResults: List<SearchMatch> = emptyList(),
+    val fileClipboard: FileClipboardState? = null,
     val showCommandPalette: Boolean = false,
     val overlay: WorkspaceOverlay = WorkspaceOverlay.None,
     val consoleLogs: List<ConsoleEntry> = emptyList(),
@@ -235,8 +245,13 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             globalReplaceQuery = s.globalReplaceQuery,
             globalSearchCaseSensitive = s.globalSearchCaseSensitive,
             globalSearchRegex = s.globalSearchRegex,
+            globalSearchWholeWord = s.globalSearchWholeWord,
+            globalSearchIncludeGlob = s.globalSearchIncludeGlob,
+            globalSearchExcludeGlob = s.globalSearchExcludeGlob,
+            globalReplacePreserveCase = s.globalReplacePreserveCase,
             globalSearchResults = s.globalSearchResults,
-            hasAppUpdate = s.appUpdateState is UpdateCheckState.UpdateAvailable
+            hasAppUpdate = s.appUpdateState is UpdateCheckState.UpdateAvailable,
+            fileClipboard = s.fileClipboard
         )
     }.distinctUntilChanged()
 
@@ -260,6 +275,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var diagnosticsJob: Job? = null
     private var completionsJob: Job? = null
+    private var globalSearchJob: Job? = null
     private var activeCloneJob: Job? = null
     private var lastUndoSnapshotMs: Long = 0L
     private var consoleIdSeq = 1L
@@ -343,6 +359,16 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             val next = state.expandedFolders.toMutableSet()
             if (relativePath in next) next.remove(relativePath) else next.add(relativePath)
             state.copy(expandedFolders = next)
+        }
+    }
+
+    fun collapseAllFolders() {
+        _uiState.update { it.copy(expandedFolders = emptySet()) }
+    }
+
+    fun refreshFileTree() {
+        viewModelScope.launch {
+            refreshTreeAndGit()
         }
     }
 
@@ -543,6 +569,59 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openSearchMatch(match: SearchMatch) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        val existing = _uiState.value.openTabs.firstOrNull { it.relativePath == match.relativePath }
+        if (existing != null) {
+            val range = computeMatchTextRange(existing.content.text, match)
+            _uiState.update { state ->
+                state.copy(
+                    openTabs = state.openTabs.map { tab ->
+                        if (tab.relativePath == match.relativePath) {
+                            tab.copy(content = tab.content.copy(selection = range))
+                        } else tab
+                    },
+                    activeTabPath = match.relativePath,
+                    overlay = WorkspaceOverlay.None,
+                    completions = emptyList()
+                )
+            }
+            scheduleDiagnostics(existing.content.text, existing.language)
+            return
+        }
+
+        viewModelScope.launch {
+            val content = fileRepository.readFile(projectId, match.relativePath)
+            val fileName = match.relativePath.substringAfterLast('/')
+            val lang = CodeLanguage.fromFileName(fileName)
+            val range = computeMatchTextRange(content, match)
+            val newTab = OpenTab(
+                relativePath = match.relativePath,
+                name = fileName,
+                language = lang,
+                content = TextFieldValue(content, range),
+                savedContent = content
+            )
+            _uiState.update { state ->
+                state.copy(
+                    openTabs = state.openTabs + newTab,
+                    activeTabPath = match.relativePath,
+                    overlay = WorkspaceOverlay.None,
+                    completions = emptyList()
+                )
+            }
+            scheduleDiagnostics(content, lang)
+        }
+    }
+
+    private fun computeMatchTextRange(content: String, match: SearchMatch): TextRange {
+        val lineStart = lineOffset(content, match.lineNumber)
+        val lineEnd = content.indexOf('\n', lineStart).let { if (it < 0) content.length else it }
+        val absStart = (lineStart + match.matchStart).coerceIn(lineStart, lineEnd)
+        val absEnd = (lineStart + match.matchEnd).coerceIn(absStart, lineEnd)
+        return TextRange(absStart, absEnd)
+    }
+
     fun selectTab(relativePath: String) {
         val tab = _uiState.value.openTabs.firstOrNull { it.relativePath == relativePath } ?: return
         _uiState.update { it.copy(activeTabPath = relativePath, completions = emptyList()) }
@@ -550,19 +629,77 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeTab(relativePath: String) {
+        closeTabSet(setOf(relativePath))
+    }
+
+    fun closeOtherTabs(keepPath: String) {
+        val toClose = _uiState.value.openTabs
+            .map { it.relativePath }
+            .filter { it != keepPath }
+            .toSet()
+        if (toClose.isEmpty()) return
+        closeTabSet(toClose, preferredActivePath = keepPath)
+    }
+
+    fun closeTabsToRight(anchorPath: String) {
+        val tabs = _uiState.value.openTabs
+        val idx = tabs.indexOfFirst { it.relativePath == anchorPath }
+        if (idx < 0 || idx >= tabs.lastIndex) return
+        val toClose = tabs.subList(idx + 1, tabs.size).map { it.relativePath }.toSet()
+        closeTabSet(toClose, preferredActivePath = anchorPath)
+    }
+
+    fun closeTabsToLeft(anchorPath: String) {
+        val tabs = _uiState.value.openTabs
+        val idx = tabs.indexOfFirst { it.relativePath == anchorPath }
+        if (idx <= 0) return
+        val toClose = tabs.subList(0, idx).map { it.relativePath }.toSet()
+        closeTabSet(toClose, preferredActivePath = anchorPath)
+    }
+
+    fun closeSavedTabs() {
+        val toClose = _uiState.value.openTabs
+            .filter { !it.isDirty }
+            .map { it.relativePath }
+            .toSet()
+        if (toClose.isEmpty()) {
+            showToast("All open tabs have unsaved changes")
+            return
+        }
+        closeTabSet(toClose)
+    }
+
+    fun closeAllTabs() {
+        val toClose = _uiState.value.openTabs.map { it.relativePath }.toSet()
+        if (toClose.isEmpty()) return
+        closeTabSet(toClose)
+    }
+
+    private fun closeTabSet(pathsToClose: Set<String>, preferredActivePath: String? = null) {
+        if (pathsToClose.isEmpty()) return
         viewModelScope.launch {
             val state = _uiState.value
-            val tab = state.openTabs.firstOrNull { it.relativePath == relativePath }
-            if (tab != null && tab.isDirty) {
-                val projectId = state.activeProject?.id
-                if (projectId != null) fileRepository.writeFile(projectId, tab.relativePath, tab.content.text)
+            val projectId = state.activeProject?.id
+            if (projectId != null) {
+                state.openTabs.forEach { tab ->
+                    if (tab.relativePath in pathsToClose && tab.isDirty) {
+                        fileRepository.writeFile(projectId, tab.relativePath, tab.content.text)
+                    }
+                }
             }
-            val remaining = state.openTabs.filterNot { it.relativePath == relativePath }
+            val remaining = state.openTabs.filterNot { it.relativePath in pathsToClose }
             val nextActive = when {
-                state.activeTabPath != relativePath -> state.activeTabPath
+                preferredActivePath != null && remaining.any { it.relativePath == preferredActivePath } -> preferredActivePath
+                state.activeTabPath != null && remaining.any { it.relativePath == state.activeTabPath } -> state.activeTabPath
                 else -> remaining.lastOrNull()?.relativePath
             }
-            _uiState.update { it.copy(openTabs = remaining, activeTabPath = nextActive, completions = emptyList()) }
+            _uiState.update {
+                it.copy(
+                    openTabs = remaining,
+                    activeTabPath = nextActive,
+                    completions = emptyList()
+                )
+            }
             refreshTreeAndGit()
         }
     }
@@ -910,10 +1047,14 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     fun duplicateFile(relativePath: String) {
         val projectId = _uiState.value.activeProject?.id ?: return
         viewModelScope.launch {
+            saveAllOpenTabs()
             val copyPath = fileRepository.duplicateFile(projectId, relativePath)
             if (copyPath != null) {
                 refreshTreeAndGit()
-                openFile(copyPath)
+                val copied = fileRepository.resolveProjectFile(projectId, copyPath)
+                if (copied != null && copied.isFile) {
+                    openFile(copyPath)
+                }
                 showToast("Duplicated to $copyPath")
             }
         }
@@ -935,11 +1076,214 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 state.copy(
                     openTabs = remaining,
-                    activeTabPath = if (state.activeTabPath == relativePath) remaining.lastOrNull()?.relativePath else state.activeTabPath
+                    activeTabPath = if (state.activeTabPath == relativePath || state.activeTabPath?.startsWith("$relativePath/") == true) {
+                        remaining.lastOrNull()?.relativePath
+                    } else state.activeTabPath
                 )
             }
             refreshTreeAndGit()
             showToast("Deleted $relativePath")
+        }
+    }
+
+    // File Management System: Copy, Cut/Move, Paste, Multi-Select Batch Delete, Zip, Unzip, Compare, Properties
+    fun copyFilePaths(paths: List<String>) {
+        val cleaned = paths.distinct().filter { it.isNotBlank() }
+        if (cleaned.isEmpty()) return
+        _uiState.update { it.copy(fileClipboard = FileClipboardState(FileClipboardMode.COPY, cleaned)) }
+        showToast("Copied ${cleaned.size} item${if (cleaned.size == 1) "" else "s"} — tap Paste in any folder")
+    }
+
+    fun cutFilePaths(paths: List<String>) {
+        val cleaned = paths.distinct().filter { it.isNotBlank() }
+        if (cleaned.isEmpty()) return
+        _uiState.update { it.copy(fileClipboard = FileClipboardState(FileClipboardMode.MOVE, cleaned)) }
+        showToast("Cut ${cleaned.size} item${if (cleaned.size == 1) "" else "s"} — tap Paste in destination folder")
+    }
+
+    fun clearFileClipboard() {
+        _uiState.update { it.copy(fileClipboard = null) }
+    }
+
+    fun pasteFileClipboardTo(targetFolderPath: String) {
+        val clip = _uiState.value.fileClipboard ?: return
+        when (clip.mode) {
+            FileClipboardMode.COPY -> copyFilePathsTo(clip.paths, targetFolderPath)
+            FileClipboardMode.MOVE -> {
+                moveFilePathsTo(clip.paths, targetFolderPath)
+                _uiState.update { it.copy(fileClipboard = null) }
+            }
+        }
+    }
+
+    fun copyFilePathsTo(paths: List<String>, targetFolderPath: String) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            saveAllOpenTabs()
+            val created = fileRepository.copyFilesOrFolders(projectId, paths, targetFolderPath)
+            if (targetFolderPath.isNotBlank()) {
+                _uiState.update { it.copy(expandedFolders = it.expandedFolders + targetFolderPath) }
+            }
+            refreshTreeAndGit()
+            _uiState.update { it.copy(isBusy = false) }
+            showToast(
+                if (created.isNotEmpty()) "Copied ${created.size} item${if (created.size == 1) "" else "s"}"
+                else "Nothing copied (check destination folder)"
+            )
+        }
+    }
+
+    fun moveFilePathsTo(paths: List<String>, targetFolderPath: String) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            saveAllOpenTabs()
+            val movedPairs = fileRepository.moveFilesOrFolders(projectId, paths, targetFolderPath)
+            if (movedPairs.isNotEmpty()) {
+                _uiState.update { state ->
+                    var nextActive = state.activeTabPath
+                    val updatedTabs = state.openTabs.map { tab ->
+                        var updatedPath = tab.relativePath
+                        for ((oldRel, newRel) in movedPairs) {
+                            if (updatedPath == oldRel) {
+                                updatedPath = newRel
+                                break
+                            } else if (updatedPath.startsWith("$oldRel/")) {
+                                updatedPath = newRel + updatedPath.removePrefix(oldRel)
+                                break
+                            }
+                        }
+                        if (updatedPath != tab.relativePath) {
+                            if (nextActive == tab.relativePath) nextActive = updatedPath
+                            val newName = updatedPath.substringAfterLast('/')
+                            tab.copy(
+                                relativePath = updatedPath,
+                                name = newName,
+                                language = CodeLanguage.fromFileName(newName)
+                            )
+                        } else tab
+                    }
+                    state.copy(
+                        openTabs = updatedTabs,
+                        activeTabPath = nextActive,
+                        expandedFolders = if (targetFolderPath.isNotBlank()) {
+                            state.expandedFolders + targetFolderPath
+                        } else state.expandedFolders
+                    )
+                }
+            }
+            refreshTreeAndGit()
+            _uiState.update { it.copy(isBusy = false) }
+            showToast(
+                if (movedPairs.isNotEmpty()) "Moved ${movedPairs.size} item${if (movedPairs.size == 1) "" else "s"}"
+                else "Nothing moved (already in destination or invalid target)"
+            )
+        }
+    }
+
+    fun batchDeletePaths(paths: List<String>) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        val cleaned = paths.distinct().filter { it.isNotBlank() }
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            var latestRevs = _uiState.value.localRevisions
+            var deletedCount = 0
+            for (rel in cleaned) {
+                val fileObj = fileRepository.resolveProjectFile(projectId, rel)
+                if (fileObj != null && fileObj.isFile) {
+                    val backup = runCatching { fileObj.readText() }.getOrDefault("")
+                    latestRevs = localHistoryStore.recordSnapshot(projectId, rel, backup, "Pre-Delete")
+                }
+                if (fileRepository.deleteFileOrFolder(projectId, rel)) {
+                    deletedCount++
+                }
+            }
+            _uiState.update { state ->
+                val remaining = state.openTabs.filterNot { tab ->
+                    cleaned.any { del -> tab.relativePath == del || tab.relativePath.startsWith("$del/") }
+                }
+                val activeStillPresent = remaining.any { it.relativePath == state.activeTabPath }
+                state.copy(
+                    localRevisions = latestRevs,
+                    openTabs = remaining,
+                    activeTabPath = if (activeStillPresent) state.activeTabPath else remaining.lastOrNull()?.relativePath,
+                    fileClipboard = state.fileClipboard?.let { clip ->
+                        val kept = clip.paths.filterNot { it in cleaned }
+                        if (kept.isEmpty()) null else clip.copy(paths = kept)
+                    }
+                )
+            }
+            refreshTreeAndGit()
+            _uiState.update { it.copy(isBusy = false) }
+            showToast("Deleted $deletedCount item${if (deletedCount == 1) "" else "s"}")
+        }
+    }
+
+    fun zipFileItems(paths: List<String>, targetFolderPath: String, archiveName: String) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            saveAllOpenTabs()
+            val zipRel = fileRepository.zipItemsToArchive(projectId, paths, targetFolderPath, archiveName)
+            if (targetFolderPath.isNotBlank()) {
+                _uiState.update { it.copy(expandedFolders = it.expandedFolders + targetFolderPath) }
+            }
+            refreshTreeAndGit()
+            _uiState.update { it.copy(isBusy = false) }
+            showToast(if (zipRel != null) "Created archive $zipRel" else "Could not create ZIP archive")
+        }
+    }
+
+    fun unzipProjectArchive(zipRelativePath: String, targetFolderPath: String) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val count = fileRepository.unzipArchive(projectId, zipRelativePath, targetFolderPath)
+            if (targetFolderPath.isNotBlank()) {
+                _uiState.update { it.copy(expandedFolders = it.expandedFolders + targetFolderPath) }
+            }
+            refreshTreeAndGit()
+            _uiState.update { it.copy(isBusy = false) }
+            showToast(
+                if (count > 0) "Extracted $count file${if (count == 1) "" else "s"}"
+                else "No files extracted from archive"
+            )
+        }
+    }
+
+    fun compareTwoFiles(leftPath: String, rightPath: String) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            val openMap = _uiState.value.openTabs.associateBy { it.relativePath }
+            val leftText = openMap[leftPath]?.content?.text ?: fileRepository.readFile(projectId, leftPath)
+            val rightText = openMap[rightPath]?.content?.text ?: fileRepository.readFile(projectId, rightPath)
+            _uiState.update {
+                it.copy(
+                    overlay = WorkspaceOverlay.FileCompare(
+                        leftPath = leftPath,
+                        leftContent = leftText,
+                        rightPath = rightPath,
+                        rightContent = rightText
+                    )
+                )
+            }
+        }
+    }
+
+    fun loadFileProperties(relativePath: String, onLoaded: (FilePropertiesInfo) -> Unit) {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            val info = fileRepository.getFileProperties(projectId, relativePath)
+            if (info != null) {
+                onLoaded(info)
+            } else {
+                showToast("Could not inspect properties for $relativePath")
+            }
         }
     }
 
@@ -1098,13 +1442,26 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Global Project Search & Replace
-    fun updateGlobalSearch(query: String, replace: String? = null, caseSensitive: Boolean? = null, regex: Boolean? = null) {
+    fun updateGlobalSearch(
+        query: String,
+        replace: String? = null,
+        caseSensitive: Boolean? = null,
+        regex: Boolean? = null,
+        wholeWord: Boolean? = null,
+        includeGlob: String? = null,
+        excludeGlob: String? = null,
+        preserveCase: Boolean? = null
+    ) {
         _uiState.update { state ->
             state.copy(
                 globalSearchQuery = query,
                 globalReplaceQuery = replace ?: state.globalReplaceQuery,
                 globalSearchCaseSensitive = caseSensitive ?: state.globalSearchCaseSensitive,
-                globalSearchRegex = regex ?: state.globalSearchRegex
+                globalSearchRegex = regex ?: state.globalSearchRegex,
+                globalSearchWholeWord = wholeWord ?: state.globalSearchWholeWord,
+                globalSearchIncludeGlob = includeGlob ?: state.globalSearchIncludeGlob,
+                globalSearchExcludeGlob = excludeGlob ?: state.globalSearchExcludeGlob,
+                globalReplacePreserveCase = preserveCase ?: state.globalReplacePreserveCase
             )
         }
         runGlobalSearch()
@@ -1113,13 +1470,23 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     fun runGlobalSearch() {
         val state = _uiState.value
         val projectId = state.activeProject?.id ?: return
-        viewModelScope.launch {
+        globalSearchJob?.cancel()
+        if (state.globalSearchQuery.isBlank()) {
+            _uiState.update { it.copy(globalSearchResults = emptyList()) }
+            return
+        }
+        globalSearchJob = viewModelScope.launch {
+            delay(110L)
+            val latest = _uiState.value
             saveAllOpenTabs()
             val results = fileRepository.searchInProject(
                 projectId = projectId,
-                query = state.globalSearchQuery,
-                caseSensitive = state.globalSearchCaseSensitive,
-                useRegex = state.globalSearchRegex
+                query = latest.globalSearchQuery,
+                caseSensitive = latest.globalSearchCaseSensitive,
+                useRegex = latest.globalSearchRegex,
+                wholeWord = latest.globalSearchWholeWord,
+                includeGlob = latest.globalSearchIncludeGlob,
+                excludeGlob = latest.globalSearchExcludeGlob
             )
             _uiState.update { it.copy(globalSearchResults = results) }
         }
@@ -1135,7 +1502,11 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 query = state.globalSearchQuery,
                 replacement = state.globalReplaceQuery,
                 caseSensitive = state.globalSearchCaseSensitive,
-                useRegex = state.globalSearchRegex
+                useRegex = state.globalSearchRegex,
+                wholeWord = state.globalSearchWholeWord,
+                includeGlob = state.globalSearchIncludeGlob,
+                excludeGlob = state.globalSearchExcludeGlob,
+                preserveCase = state.globalReplacePreserveCase
             )
             reloadOpenTabsFromDisk()
             runGlobalSearch()
@@ -1686,7 +2057,20 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     // Multiple GitHub Accounts & GitHub Studio Hub
     fun openGitHubHub() {
-        _uiState.update { it.copy(overlay = WorkspaceOverlay.GitHubHub) }
+        openGitHubHubTab(-1)
+    }
+
+    fun openGitHubReleases() {
+        openGitHubHubTab(6)
+    }
+
+    fun openGitHubHubTab(initialTab: Int) {
+        _uiState.update {
+            it.copy(
+                gitHubHub = it.gitHubHub.copy(initialTab = initialTab),
+                overlay = WorkspaceOverlay.GitHubHub
+            )
+        }
         refreshGitHubHubAll()
     }
 
@@ -2245,18 +2629,188 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createRelease(tag: String, title: String, notes: String, prerelease: Boolean) {
+    fun createRelease(
+        tag: String,
+        title: String,
+        notes: String,
+        draft: Boolean,
+        prerelease: Boolean,
+        targetBranch: String
+    ) {
         val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl) ?: return
         val token = effectiveGitHubToken()
-        val branch = _uiState.value.gitState.currentBranch
+        val branch = targetBranch.ifBlank { _uiState.value.gitState.currentBranch }
         viewModelScope.launch {
             _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true)) }
-            gitHubApi.createRelease(parsed.first, parsed.second, tag, title, notes, prerelease, branch, token)
+            gitHubApi.createRelease(
+                owner = parsed.first,
+                repo = parsed.second,
+                tagName = tag,
+                name = title,
+                body = notes,
+                draft = draft,
+                prerelease = prerelease,
+                targetBranch = branch,
+                generateReleaseNotes = false,
+                token = token
+            )
                 .onSuccess { rel ->
-                    showToast("Published release ${rel.tagName}")
+                    val verb = if (rel.isDraft) "Saved draft release" else "Published release"
+                    showToast("$verb ${rel.tagName}")
                     loadReleasesInternal(parsed.first, parsed.second, token)
                 }
-                .onFailure { err -> showToast(err.message ?: "Release failed") }
+                .onFailure { err -> showToast(err.message ?: "Release creation failed") }
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
+        }
+    }
+
+    fun updateRelease(
+        releaseId: Long,
+        tag: String,
+        title: String,
+        notes: String,
+        draft: Boolean,
+        prerelease: Boolean,
+        targetBranch: String
+    ) {
+        val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl) ?: return
+        val token = effectiveGitHubToken()
+        viewModelScope.launch {
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true)) }
+            gitHubApi.updateRelease(
+                owner = parsed.first,
+                repo = parsed.second,
+                releaseId = releaseId,
+                tagName = tag,
+                name = title,
+                body = notes,
+                draft = draft,
+                prerelease = prerelease,
+                targetBranch = targetBranch,
+                token = token
+            )
+                .onSuccess { rel ->
+                    showToast("Updated release ${rel.tagName}")
+                    loadReleasesInternal(parsed.first, parsed.second, token)
+                }
+                .onFailure { err -> showToast(err.message ?: "Failed to update release") }
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
+        }
+    }
+
+    fun publishDraftRelease(release: GitHubRelease) {
+        updateRelease(
+            releaseId = release.id,
+            tag = release.tagName,
+            title = release.name,
+            notes = release.body,
+            draft = false,
+            prerelease = release.isPrerelease,
+            targetBranch = release.targetCommitish.ifBlank { _uiState.value.gitState.currentBranch }
+        )
+    }
+
+    fun deleteRelease(releaseId: Long) {
+        val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl) ?: return
+        val token = effectiveGitHubToken()
+        viewModelScope.launch {
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true)) }
+            gitHubApi.deleteRelease(parsed.first, parsed.second, releaseId, token)
+                .onSuccess {
+                    showToast("Deleted GitHub release")
+                    loadReleasesInternal(parsed.first, parsed.second, token)
+                }
+                .onFailure { err -> showToast(err.message ?: "Delete release failed") }
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
+        }
+    }
+
+    fun generateReleaseNotes(
+        tagName: String,
+        targetBranch: String,
+        onResult: (String, String) -> Unit
+    ) {
+        val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl)
+        if (parsed == null) {
+            onResult("", "")
+            showToast("Link a GitHub repository first")
+            return
+        }
+        val token = effectiveGitHubToken()
+        viewModelScope.launch {
+            gitHubApi.generateReleaseNotes(parsed.first, parsed.second, tagName, targetBranch, token)
+                .onSuccess { (genName, genBody) ->
+                    onResult(genName, genBody)
+                    showToast("Generated release notes for $tagName")
+                }
+                .onFailure { err ->
+                    onResult("", "")
+                    showToast(err.message ?: "Could not auto-generate release notes")
+                }
+        }
+    }
+
+    fun uploadReleaseAsset(release: GitHubRelease, uri: Uri) {
+        val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl) ?: return
+        val token = effectiveGitHubToken()
+        val resolver = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(uploadingReleaseId = release.id)) }
+            val prepared = withContext(Dispatchers.IO) {
+                runCatching {
+                    var fileName = "release-asset.bin"
+                    var fileSize = -1L
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                                fileName = cursor.getString(nameIdx).ifBlank { fileName }
+                            }
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                fileSize = cursor.getLong(sizeIdx)
+                            }
+                        }
+                    }
+                    if (fileSize > 60L * 1024L * 1024L) {
+                        error("Asset exceeds 60 MB upload limit")
+                    }
+                    val mime = resolver.getType(uri).orEmpty().ifBlank { "application/octet-stream" }
+                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("Could not read selected file")
+                    if (bytes.size > 60 * 1024 * 1024) {
+                        error("Asset exceeds 60 MB upload limit")
+                    }
+                    Triple(fileName, mime, bytes)
+                }
+            }
+            prepared
+                .onSuccess { (fileName, mime, bytes) ->
+                    gitHubApi.uploadReleaseAsset(release.uploadUrl, fileName, mime, bytes, token)
+                        .onSuccess { asset ->
+                            showToast("Uploaded ${asset.name}")
+                            loadReleasesInternal(parsed.first, parsed.second, token)
+                        }
+                        .onFailure { err -> showToast(err.message ?: "Asset upload failed") }
+                }
+                .onFailure { err ->
+                    showToast(err.message ?: "Failed to read file for upload")
+                }
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(uploadingReleaseId = null)) }
+        }
+    }
+
+    fun deleteReleaseAsset(assetId: Long) {
+        val parsed = GitHubApiClient.parseOwnerRepo(_uiState.value.gitState.remoteUrl) ?: return
+        val token = effectiveGitHubToken()
+        viewModelScope.launch {
+            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true)) }
+            gitHubApi.deleteReleaseAsset(parsed.first, parsed.second, assetId, token)
+                .onSuccess {
+                    showToast("Deleted release asset")
+                    loadReleasesInternal(parsed.first, parsed.second, token)
+                }
+                .onFailure { err -> showToast(err.message ?: "Failed to delete asset") }
             _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
         }
     }

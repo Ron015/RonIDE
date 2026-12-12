@@ -12,11 +12,14 @@ data class LanguageSyntaxSpec(
     val supportsBlockComments: Boolean = true,
     val supportsHashComments: Boolean = false,
     val supportsDashComments: Boolean = false,
+    val supportsSemicolonComments: Boolean = false,
     val supportsHtmlTags: Boolean = false,
     val supportsCssRules: Boolean = false,
     val supportsAnnotations: Boolean = false,
     val supportsPreprocessor: Boolean = false,
     val supportsDollarVars: Boolean = false,
+    val supportsStringInterpolation: Boolean = false,
+    val supportsTripleQuotes: Boolean = false,
     val supportsRustMacros: Boolean = false
 )
 
@@ -67,17 +70,30 @@ object LanguageCatalog {
             supportsSlashComments = false,
             supportsBlockComments = false,
             supportsHashComments = true,
-            supportsAnnotations = true
+            supportsAnnotations = true,
+            supportsTripleQuotes = true
         ),
         CodeLanguage.JAVA to LanguageSyntaxSpec(
             keywords = setOf("abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float", "for", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "null", "package", "private", "protected", "public", "record", "return", "sealed", "short", "static", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "true", "try", "var", "void", "volatile", "while", "yield"),
             builtInTypes = setOf("String", "Integer", "Long", "Double", "Boolean", "Object", "List", "ArrayList", "Map", "HashMap", "Set", "Optional", "Stream", "System", "Math", "Exception", "RuntimeException", "Runnable", "Thread"),
-            supportsAnnotations = true
+            supportsAnnotations = true,
+            supportsTripleQuotes = true
         ),
         CodeLanguage.KOTLIN to LanguageSyntaxSpec(
-            keywords = setOf("abstract", "actual", "annotation", "as", "break", "by", "catch", "class", "companion", "const", "constructor", "continue", "crossinline", "data", "do", "else", "enum", "expect", "external", "false", "final", "finally", "for", "fun", "if", "import", "in", "infix", "init", "inline", "inner", "interface", "internal", "is", "lateinit", "noinline", "null", "object", "open", "operator", "out", "override", "package", "private", "protected", "public", "reified", "return", "sealed", "super", "suspend", "tailrec", "this", "throw", "true", "try", "typealias", "val", "var", "vararg", "when", "where", "while"),
-            builtInTypes = setOf("String", "Int", "Long", "Float", "Double", "Boolean", "Char", "Unit", "Any", "Nothing", "List", "MutableList", "Map", "MutableMap", "Set", "Flow", "StateFlow", "Result", "Pair", "Triple"),
-            supportsAnnotations = true
+            keywords = setOf("abstract", "actual", "annotation", "as", "break", "by", "catch", "class", "companion", "const", "constructor", "continue", "crossinline", "data", "delegate", "do", "dynamic", "else", "enum", "expect", "external", "false", "field", "file", "final", "finally", "for", "fun", "get", "if", "import", "in", "infix", "init", "inline", "inner", "interface", "internal", "is", "it", "lateinit", "noinline", "null", "object", "open", "operator", "out", "override", "package", "param", "private", "property", "protected", "public", "receiver", "reified", "return", "sealed", "set", "setparam", "super", "suspend", "tailrec", "this", "throw", "true", "try", "typealias", "typeof", "val", "value", "var", "vararg", "when", "where", "while"),
+            builtInTypes = setOf("String", "Int", "Long", "Float", "Double", "Boolean", "Char", "Byte", "Short", "Unit", "Any", "Nothing", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Sequence", "Array", "ByteArray", "IntArray", "Flow", "StateFlow", "MutableStateFlow", "SharedFlow", "Result", "Pair", "Triple", "CoroutineScope", "Job", "Modifier", "Color", "Composable", "remember", "mutableStateOf", "LaunchedEffect", "println"),
+            supportsAnnotations = true,
+            supportsDollarVars = true,
+            supportsStringInterpolation = true,
+            supportsTripleQuotes = true
+        ),
+        CodeLanguage.GROOVY to LanguageSyntaxSpec(
+            keywords = setOf("abstract", "as", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "def", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float", "for", "goto", "if", "implements", "import", "in", "instanceof", "int", "interface", "long", "native", "new", "null", "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "threadsafe", "throw", "throws", "trait", "transient", "true", "try", "var", "void", "volatile", "while", "plugins", "android", "dependencies", "repositories", "buildTypes", "defaultConfig", "implementation", "testImplementation", "androidTestImplementation", "compileOnly", "runtimeOnly", "api", "kapt", "ksp", "task", "apply", "ext", "allprojects", "subprojects"),
+            builtInTypes = setOf("String", "Integer", "Long", "Double", "Boolean", "List", "Map", "Set", "File", "Project", "Closure", "GString"),
+            supportsAnnotations = true,
+            supportsDollarVars = true,
+            supportsStringInterpolation = true,
+            supportsTripleQuotes = true
         ),
         CodeLanguage.C to LanguageSyntaxSpec(
             keywords = setOf("auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "NULL", "true", "false"),
@@ -198,6 +214,75 @@ object LanguageCatalog {
             supportsBlockComments = false,
             supportsHashComments = true,
             supportsDollarVars = true
+        ),
+        CodeLanguage.OBJC to LanguageSyntaxSpec(
+            keywords = setOf("@interface", "@implementation", "@protocol", "@end", "@property", "@synthesize", "@dynamic", "@class", "@selector", "@try", "@catch", "@finally", "@throw", "@autoreleasepool", "self", "super", "nil", "YES", "NO", "BOOL", "id", "instancetype", "if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "void", "int", "float", "double", "char", "const", "static", "extern", "typedef", "struct", "enum", "strong", "weak", "copy", "assign", "nonatomic", "atomic", "readonly", "readwrite"),
+            builtInTypes = setOf("NSObject", "NSString", "NSArray", "NSMutableArray", "NSDictionary", "NSMutableDictionary", "NSNumber", "NSInteger", "NSUInteger", "CGFloat", "UIView", "UIViewController", "NSLog"),
+            supportsAnnotations = true,
+            supportsPreprocessor = true
+        ),
+        CodeLanguage.PERL to LanguageSyntaxSpec(
+            keywords = setOf("my", "our", "local", "sub", "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "do", "next", "last", "redo", "return", "use", "require", "package", "begin", "end", "print", "say", "printf", "die", "warn", "eval", "defined", "undef", "exists", "delete", "keys", "values", "push", "pop", "shift", "unshift", "split", "join", "map", "grep", "sort", "open", "close", "chomp", "strict", "warnings"),
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsHashComments = true,
+            supportsDollarVars = true,
+            supportsStringInterpolation = true
+        ),
+        CodeLanguage.BATCH to LanguageSyntaxSpec(
+            keywords = setOf("ECHO", "OFF", "ON", "SET", "SETLOCAL", "ENDLOCAL", "IF", "ELSE", "EXIST", "DEFINED", "NOT", "EQU", "NEQ", "LSS", "LEQ", "GTR", "GEQ", "FOR", "IN", "DO", "GOTO", "CALL", "EXIT", "REM", "PAUSE", "CLS", "CD", "DIR", "COPY", "XCOPY", "ROBOCOPY", "MOVE", "DEL", "MKDIR", "RMDIR", "START", "TITLE", "COLOR", "SHIFT", "ERRORLEVEL"),
+            caseInsensitiveKeywords = true,
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsHashComments = false
+        ),
+        CodeLanguage.HASKELL to LanguageSyntaxSpec(
+            keywords = setOf("module", "where", "import", "qualified", "as", "hiding", "data", "type", "newtype", "class", "instance", "deriving", "let", "in", "do", "case", "of", "if", "then", "else", "infix", "infixl", "infixr", "default", "forall", "True", "False", "Nothing", "Just", "Left", "Right"),
+            builtInTypes = setOf("Int", "Integer", "Float", "Double", "Bool", "Char", "String", "Maybe", "Either", "IO", "Ordering", "Eq", "Ord", "Show", "Read", "Functor", "Applicative", "Monad", "putStrLn", "print", "map", "filter", "foldl", "foldr"),
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsDashComments = true
+        ),
+        CodeLanguage.CLOJURE to LanguageSyntaxSpec(
+            keywords = setOf("def", "defn", "defn-", "defmacro", "defmulti", "defmethod", "defprotocol", "defrecord", "deftype", "ns", "require", "import", "use", "let", "fn", "if", "when", "when-not", "cond", "case", "do", "loop", "recur", "try", "catch", "finally", "throw", "true", "false", "nil", "and", "or", "not"),
+            builtInTypes = setOf("map", "filter", "reduce", "assoc", "dissoc", "get", "conj", "into", "vec", "list", "set", "hash-map", "println", "str", "count", "first", "rest", "atom", "swap!", "reset!"),
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsSemicolonComments = true
+        ),
+        CodeLanguage.ZIG to LanguageSyntaxSpec(
+            keywords = setOf("const", "var", "fn", "pub", "return", "if", "else", "switch", "while", "for", "break", "continue", "defer", "errdefer", "try", "catch", "orelse", "and", "or", "struct", "enum", "union", "error", "comptime", "inline", "extern", "export", "packed", "align", "test", "true", "false", "null", "undefined", "unreachable", "anytype", "anyframe", "async", "await", "suspend", "resume"),
+            builtInTypes = setOf("i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f16", "f32", "f64", "bool", "void", "noreturn", "type", "anyerror", "comptime_int", "comptime_float", "std"),
+            supportsBlockComments = false,
+            supportsAnnotations = true
+        ),
+        CodeLanguage.PROTO to LanguageSyntaxSpec(
+            keywords = setOf("syntax", "edition", "package", "import", "public", "weak", "option", "message", "enum", "service", "rpc", "returns", "stream", "oneof", "map", "reserved", "extensions", "extend", "to", "max", "repeated", "optional", "required", "true", "false"),
+            builtInTypes = setOf("double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes")
+        ),
+        CodeLanguage.TERRAFORM to LanguageSyntaxSpec(
+            keywords = setOf("resource", "data", "variable", "output", "locals", "module", "provider", "terraform", "backend", "required_providers", "dynamic", "for_each", "count", "depends_on", "lifecycle", "provisioner", "connection", "for", "in", "if", "true", "false", "null"),
+            builtInTypes = setOf("string", "number", "bool", "list", "set", "map", "object", "tuple", "any"),
+            supportsHashComments = true,
+            supportsDollarVars = true,
+            supportsStringInterpolation = true
+        ),
+        CodeLanguage.CMAKE to LanguageSyntaxSpec(
+            keywords = setOf("cmake_minimum_required", "project", "add_executable", "add_library", "target_link_libraries", "target_include_directories", "target_compile_options", "target_compile_definitions", "set", "unset", "option", "if", "elseif", "else", "endif", "foreach", "endforeach", "while", "endwhile", "function", "endfunction", "macro", "endmacro", "include", "find_package", "find_library", "add_subdirectory", "install", "message", "file", "list", "string", "PUBLIC", "PRIVATE", "INTERFACE", "REQUIRED", "SHARED", "STATIC", "ON", "OFF", "TRUE", "FALSE"),
+            caseInsensitiveKeywords = true,
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsHashComments = true,
+            supportsDollarVars = true
+        ),
+        CodeLanguage.ASM to LanguageSyntaxSpec(
+            keywords = setOf("mov", "lea", "push", "pop", "add", "sub", "mul", "imul", "div", "idiv", "inc", "dec", "and", "or", "xor", "not", "shl", "shr", "cmp", "test", "jmp", "je", "jne", "jg", "jge", "jl", "jle", "jz", "jnz", "call", "ret", "nop", "syscall", "int", "ldr", "str", "bl", "bx", "b", "beq", "bne", "section", "global", "extern", "db", "dw", "dd", "dq", "equ", "times", "segment"),
+            builtInTypes = setOf("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "eax", "ebx", "ecx", "edx", "esp", "ebp", "al", "ah", "r0", "r1", "r2", "r3", "sp", "lr", "pc", "x0", "x1", "x2", "w0", "w1"),
+            caseInsensitiveKeywords = true,
+            supportsSlashComments = false,
+            supportsBlockComments = false,
+            supportsHashComments = true,
+            supportsSemicolonComments = true
         )
     )
 

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -106,6 +107,7 @@ fun GitPanelContent(
     onCreateWorkflowTemplate: (WorkflowTemplateItem) -> Unit,
     onOpenCloneDialog: () -> Unit,
     onOpenGitHubHub: () -> Unit,
+    onOpenGitHubReleases: () -> Unit = onOpenGitHubHub,
     onOpenLocalHistory: () -> Unit
 ) {
     val palette = LocalSyntaxPalette.current
@@ -178,6 +180,9 @@ fun GitPanelContent(
                     }
                     IconButton(onClick = onOpenLocalHistory, modifier = Modifier.size(32.dp).testTag("git_panel_local_history_btn")) {
                         Icon(Icons.Rounded.History, contentDescription = "Local File History ($localHistoryCount)", tint = palette.gutterText, modifier = Modifier.size(17.dp))
+                    }
+                    IconButton(onClick = onOpenGitHubReleases, modifier = Modifier.size(32.dp).testTag("git_panel_releases_btn")) {
+                        Icon(Icons.Rounded.NewReleases, contentDescription = "GitHub Releases", tint = Color(0xFFFBBF24), modifier = Modifier.size(17.dp))
                     }
                     IconButton(onClick = onOpenGitHubHub, modifier = Modifier.size(32.dp).testTag("git_panel_github_hub_btn")) {
                         Icon(Icons.Rounded.Hub, contentDescription = "Open GitHub Studio", tint = palette.gutterText, modifier = Modifier.size(17.dp))

@@ -14,6 +14,7 @@ import android.text.TextWatcher
 import android.text.method.ArrowKeyMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
@@ -28,11 +29,16 @@ import android.widget.OverScroller
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.res.ResourcesCompat
@@ -54,12 +60,15 @@ import kotlin.math.roundToInt
 
 private class SyntaxFgSpan(color: Int) : ForegroundColorSpan(color)
 private class SyntaxBgSpan(color: Int) : BackgroundColorSpan(color)
+private class SyntaxStyleSpan(style: Int) : StyleSpan(style)
 
 internal data class NativeHighlightSpan(
     val start: Int,
     val end: Int,
     val fgArgb: Int,
-    val bgArgb: Int
+    val bgArgb: Int,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false
 )
 
 /**
@@ -408,6 +417,9 @@ class NativeCodeEditText(context: Context) : EditText(context) {
         invalidate()
     }
 
+    private var pendingHighlightText: String? = null
+    private var pendingHighlightSpans: List<NativeHighlightSpan>? = null
+
     fun syncExternalValue(external: TextFieldValue, filePathChanged: Boolean) {
         val currentEditable = text
         val currentText = currentEditable?.toString().orEmpty()
@@ -431,6 +443,10 @@ class NativeCodeEditText(context: Context) : EditText(context) {
                 if (filePathChanged) {
                     scrollTo(0, 0)
                 }
+                val cachedSpans = pendingHighlightSpans
+                if (cachedSpans != null && pendingHighlightText == extText) {
+                    applySpansToEditable(text, cachedSpans)
+                }
             }
             val safeLen = text?.length ?: 0
             setSelection(
@@ -446,14 +462,23 @@ class NativeCodeEditText(context: Context) : EditText(context) {
     }
 
     internal fun applyHighlightSpans(expectedText: String, spans: List<NativeHighlightSpan>) {
+        pendingHighlightText = expectedText
+        pendingHighlightSpans = spans
         val editable = text ?: return
         if (editable.length != expectedText.length || editable.toString() != expectedText) {
             return
         }
+        applySpansToEditable(editable, spans)
+    }
+
+    private fun applySpansToEditable(editable: Editable?, spans: List<NativeHighlightSpan>) {
+        if (editable == null) return
         val oldFg = editable.getSpans(0, editable.length, SyntaxFgSpan::class.java)
         for (span in oldFg) editable.removeSpan(span)
         val oldBg = editable.getSpans(0, editable.length, SyntaxBgSpan::class.java)
         for (span in oldBg) editable.removeSpan(span)
+        val oldStyle = editable.getSpans(0, editable.length, SyntaxStyleSpan::class.java)
+        for (span in oldStyle) editable.removeSpan(span)
 
         val len = editable.length
         for (item in spans) {
@@ -466,7 +491,16 @@ class NativeCodeEditText(context: Context) : EditText(context) {
             if (item.bgArgb != 0) {
                 editable.setSpan(SyntaxBgSpan(item.bgArgb), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+            if (item.isBold || item.isItalic) {
+                val style = when {
+                    item.isBold && item.isItalic -> Typeface.BOLD_ITALIC
+                    item.isBold -> Typeface.BOLD
+                    else -> Typeface.ITALIC
+                }
+                editable.setSpan(SyntaxStyleSpan(style), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
         }
+        invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -985,6 +1019,7 @@ fun NativeCodeEditorSurface(
     modifier: Modifier = Modifier
 ) {
     val editorHolder = remember { arrayOfNulls<NativeCodeEditText>(1) }
+    var attachedEditor by remember { mutableStateOf<NativeCodeEditText?>(null) }
     val lastFileKey = remember { arrayOfNulls<String>(1) }
     val latestOnValueChange = remember { arrayOf(onValueChange) }
     latestOnValueChange[0] = onValueChange
@@ -993,6 +1028,7 @@ fun NativeCodeEditorSurface(
 
     // Run syntax highlighting off the UI thread so typing & scrolling never stall
     LaunchedEffect(
+        attachedEditor,
         fileKey,
         value.text,
         language,
@@ -1001,9 +1037,10 @@ fun NativeCodeEditorSurface(
         searchCaseSensitive,
         searchUseRegex
     ) {
+        val targetEditor = attachedEditor ?: editorHolder[0] ?: return@LaunchedEffect
         val code = value.text
-        if (code.length > 4_000) {
-            delay(45L)
+        if (code.length > 6_000) {
+            delay(30L)
         }
         val computedSpans = withContext(Dispatchers.Default) {
             val annotated = SyntaxHighlighter.highlight(
@@ -1017,16 +1054,19 @@ fun NativeCodeEditorSurface(
             annotated.spanStyles.map { range ->
                 val fg = if (range.item.color != Color.Unspecified) range.item.color.toArgb() else 0
                 val bg = if (range.item.background != Color.Unspecified) range.item.background.toArgb() else 0
-                NativeHighlightSpan(range.start, range.end, fg, bg)
+                val isBold = range.item.fontWeight == FontWeight.Bold || range.item.fontWeight == FontWeight.SemiBold
+                val isItalic = range.item.fontStyle == FontStyle.Italic
+                NativeHighlightSpan(range.start, range.end, fg, bg, isBold, isItalic)
             }
         }
-        editorHolder[0]?.applyHighlightSpans(code, computedSpans)
+        targetEditor.applyHighlightSpans(code, computedSpans)
     }
 
     DisposableEffect(Unit) {
         onDispose {
             editorHolder[0]?.cleanup()
             editorHolder[0] = null
+            attachedEditor = null
         }
     }
 
@@ -1035,6 +1075,7 @@ fun NativeCodeEditorSurface(
         factory = { ctx ->
             NativeCodeEditText(ctx).apply {
                 editorHolder[0] = this
+                attachedEditor = this
                 showLineNumbers = settings.showLineNumbers
                 highlightActiveLine = settings.highlightActiveLine
                 showErrorUnderlines = settings.showErrorUnderlines

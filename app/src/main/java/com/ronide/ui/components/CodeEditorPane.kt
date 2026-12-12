@@ -1,8 +1,10 @@
 package com.ronide.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,11 +47,14 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.KeyboardTab
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,16 +91,24 @@ import com.ronide.ui.theme.LocalSyntaxPalette
 import com.ronide.ui.theme.toFontFamily
 import com.ronide.util.DevicePerformanceProfile
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OpenTabsBar(
     tabs: List<OpenTabHeader>,
     activeTabPath: String?,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
+    onCloseOtherTabs: (String) -> Unit,
+    onCloseTabsToRight: (String) -> Unit,
+    onCloseTabsToLeft: (String) -> Unit,
+    onCloseSavedTabs: () -> Unit,
+    onCloseAllTabs: () -> Unit,
     onNewFileClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalSyntaxPalette.current
+    var showBarMenu by remember { mutableStateOf(false) }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -112,54 +125,160 @@ fun OpenTabsBar(
                 val isActive = tab.relativePath == activeTabPath
                 val badgeColor = IdeThemes.languageBadgeColor(tab.language)
                 val tabShape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp)
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .padding(horizontal = 2.dp)
-                        .background(if (isActive) palette.editorBg else Color.Transparent, tabShape)
-                        .then(
-                            if (isActive) Modifier.border(1.dp, palette.borderSubtle, tabShape)
-                            else Modifier
-                        )
-                        .clickable { onSelectTab(tab.relativePath) }
-                        .padding(start = 10.dp, end = 4.dp)
-                        .testTag("tab_${tab.name}"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
+                val tabIndex = tabs.indexOfFirst { it.relativePath == tab.relativePath }
+                var showTabMenu by remember(tab.relativePath) { mutableStateOf(false) }
+
+                Box {
+                    Row(
                         modifier = Modifier
-                            .size(8.dp)
-                            .background(badgeColor, CircleShape)
-                    )
-                    Text(
-                        text = tab.name,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isActive) palette.textPrimary else palette.gutterText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 136.dp)
-                    )
-                    if (tab.isDirty) {
+                            .height(38.dp)
+                            .padding(horizontal = 2.dp)
+                            .background(if (isActive) palette.editorBg else Color.Transparent, tabShape)
+                            .then(
+                                if (isActive) Modifier.border(1.dp, palette.borderSubtle, tabShape)
+                                else Modifier
+                            )
+                            .combinedClickable(
+                                onClick = { onSelectTab(tab.relativePath) },
+                                onLongClick = { showTabMenu = true }
+                            )
+                            .padding(start = 10.dp, end = 4.dp)
+                            .testTag("tab_${tab.name}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
-                                .background(palette.accent, CircleShape)
+                                .size(8.dp)
+                                .background(badgeColor, CircleShape)
                         )
+                        Text(
+                            text = tab.name,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isActive) palette.textPrimary else palette.gutterText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 136.dp)
+                        )
+                        if (tab.isDirty) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .background(palette.accent, CircleShape)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clickable { onCloseTab(tab.relativePath) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close ${tab.name}",
+                                tint = palette.gutterText,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clickable { onCloseTab(tab.relativePath) },
-                        contentAlignment = Alignment.Center
+
+                    DropdownMenu(
+                        expanded = showTabMenu,
+                        onDismissRequest = { showTabMenu = false }
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close ${tab.name}",
-                            tint = palette.gutterText,
-                            modifier = Modifier.size(14.dp)
+                        DropdownMenuItem(
+                            text = { Text("Close This Tab") },
+                            onClick = { showTabMenu = false; onCloseTab(tab.relativePath) }
+                        )
+                        if (tabs.size > 1) {
+                            DropdownMenuItem(
+                                text = { Text("Close Others") },
+                                onClick = { showTabMenu = false; onCloseOtherTabs(tab.relativePath) }
+                            )
+                        }
+                        if (tabIndex in 0 until tabs.lastIndex) {
+                            DropdownMenuItem(
+                                text = { Text("Close Tabs to the Right") },
+                                onClick = { showTabMenu = false; onCloseTabsToRight(tab.relativePath) }
+                            )
+                        }
+                        if (tabIndex > 0) {
+                            DropdownMenuItem(
+                                text = { Text("Close Tabs to the Left") },
+                                onClick = { showTabMenu = false; onCloseTabsToLeft(tab.relativePath) }
+                            )
+                        }
+                        if (tabs.any { !it.isDirty }) {
+                            DropdownMenuItem(
+                                text = { Text("Close Saved Tabs") },
+                                onClick = { showTabMenu = false; onCloseSavedTabs() }
+                            )
+                        }
+                        HorizontalDivider(color = palette.borderSubtle)
+                        DropdownMenuItem(
+                            text = { Text("Close All Tabs", color = MaterialTheme.colorScheme.error) },
+                            onClick = { showTabMenu = false; onCloseAllTabs() }
                         )
                     }
+                }
+            }
+        }
+
+        if (tabs.isNotEmpty()) {
+            Box {
+                IconButton(
+                    onClick = { showBarMenu = true },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("tabs_close_menu_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Tab close options",
+                        tint = palette.gutterText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = showBarMenu,
+                    onDismissRequest = { showBarMenu = false }
+                ) {
+                    activeTabPath?.let { active ->
+                        DropdownMenuItem(
+                            text = { Text("Close Active Tab") },
+                            onClick = { showBarMenu = false; onCloseTab(active) }
+                        )
+                        if (tabs.size > 1) {
+                            DropdownMenuItem(
+                                text = { Text("Close All Except Active") },
+                                onClick = { showBarMenu = false; onCloseOtherTabs(active) }
+                            )
+                            val activeIdx = tabs.indexOfFirst { it.relativePath == active }
+                            if (activeIdx in 0 until tabs.lastIndex) {
+                                DropdownMenuItem(
+                                    text = { Text("Close Tabs to the Right") },
+                                    onClick = { showBarMenu = false; onCloseTabsToRight(active) }
+                                )
+                            }
+                            if (activeIdx > 0) {
+                                DropdownMenuItem(
+                                    text = { Text("Close Tabs to the Left") },
+                                    onClick = { showBarMenu = false; onCloseTabsToLeft(active) }
+                                )
+                            }
+                        }
+                    }
+                    if (tabs.any { !it.isDirty }) {
+                        DropdownMenuItem(
+                            text = { Text("Close Saved Tabs") },
+                            onClick = { showBarMenu = false; onCloseSavedTabs() }
+                        )
+                    }
+                    HorizontalDivider(color = palette.borderSubtle)
+                    DropdownMenuItem(
+                        text = { Text("Close All Tabs (${tabs.size})", color = MaterialTheme.colorScheme.error) },
+                        onClick = { showBarMenu = false; onCloseAllTabs() }
+                    )
                 }
             }
         }

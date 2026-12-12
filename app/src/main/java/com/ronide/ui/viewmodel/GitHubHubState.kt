@@ -36,6 +36,8 @@ data class GitHubHubState(
     val issueFilter: String = "open",
     val releases: List<GitHubRelease> = emptyList(),
     val gists: List<GitHubGist> = emptyList(),
+    val uploadingReleaseId: Long? = null,
+    val initialTab: Int = -1,
     val isLoading: Boolean = false,
     val errorMessage: String? = null
 ) {

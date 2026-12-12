@@ -1,15 +1,28 @@
 package com.ronide.ui.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -27,6 +40,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ronide.data.model.GitHubMergeMethod
 import com.ronide.data.model.GitHubPullRequest
+import com.ronide.data.model.GitHubRelease
 
 @Composable
 fun AddGitHubAccountDialog(
@@ -307,42 +321,119 @@ fun CommentIssueDialog(
 }
 
 @Composable
-fun CreateReleaseDialog(
+fun ReleaseEditorDialog(
+    editingRelease: GitHubRelease? = null,
+    branches: List<String> = listOf("main"),
+    defaultBranch: String = "main",
+    onGenerateNotes: (tagName: String, targetBranch: String, onResult: (String, String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
-    onCreate: (tag: String, title: String, notes: String, prerelease: Boolean) -> Unit
+    onSave: (
+        tag: String,
+        title: String,
+        notes: String,
+        draft: Boolean,
+        prerelease: Boolean,
+        targetBranch: String
+    ) -> Unit
 ) {
-    var tag by remember { mutableStateOf("v1.0.0") }
-    var title by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
-    var prerelease by remember { mutableStateOf(false) }
+    val isEditing = editingRelease != null
+    var tag by remember(editingRelease?.id) { mutableStateOf(editingRelease?.tagName ?: "v1.0.0") }
+    var title by remember(editingRelease?.id) { mutableStateOf(editingRelease?.name ?: "") }
+    var notes by remember(editingRelease?.id) { mutableStateOf(editingRelease?.body ?: "") }
+    var draft by remember(editingRelease?.id) { mutableStateOf(editingRelease?.isDraft ?: false) }
+    var prerelease by remember(editingRelease?.id) { mutableStateOf(editingRelease?.isPrerelease ?: false) }
+    var targetBranch by remember(editingRelease?.id, defaultBranch) {
+        mutableStateOf(editingRelease?.targetCommitish?.ifBlank { defaultBranch } ?: defaultBranch)
+    }
+    var isGenerating by remember { mutableStateOf(false) }
+    val branchOptions = remember(branches, defaultBranch, targetBranch) {
+        (listOf(targetBranch, defaultBranch) + branches).filter { it.isNotBlank() }.distinct()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Publish GitHub Release") },
+        title = { Text(if (isEditing) "Edit GitHub Release" else "Create GitHub Release") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = tag,
                     onValueChange = { tag = it },
-                    label = { Text("Tag Name (e.g. v1.0.0)") },
+                    label = { Text("Tag Name (e.g. v1.0.21)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("release_tag_input")
                 )
+
+                if (branchOptions.isNotEmpty()) {
+                    Text("Target Branch", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        branchOptions.forEach { br ->
+                            FilterChip(
+                                selected = targetBranch == br,
+                                onClick = { targetBranch = br },
+                                label = { Text(br, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("Release Title") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("release_title_input")
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Release Notes (Markdown)", style = MaterialTheme.typography.labelSmall)
+                    OutlinedButton(
+                        onClick = {
+                            if (tag.isNotBlank() && !isGenerating) {
+                                isGenerating = true
+                                onGenerateNotes(tag.trim(), targetBranch) { genName, genBody ->
+                                    if (title.isBlank() && genName.isNotBlank()) title = genName
+                                    if (genBody.isNotBlank()) notes = genBody
+                                    isGenerating = false
+                                }
+                            }
+                        },
+                        enabled = tag.isNotBlank() && !isGenerating,
+                        modifier = Modifier.height(30.dp).testTag("release_auto_notes_btn")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isGenerating) "Generating..." else "Auto-Generate", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+
                 OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it },
-                    label = { Text("Release Notes (Markdown)") },
-                    minLines = 3,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
+                    placeholder = { Text("## What's Changed\n- New features and bug fixes...") },
+                    minLines = 4,
+                    maxLines = 7,
+                    modifier = Modifier.fillMaxWidth().testTag("release_notes_input")
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { draft = !draft },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = draft, onCheckedChange = { draft = it })
+                    Text("Save as draft (unpublished)", style = MaterialTheme.typography.bodySmall)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { prerelease = !prerelease },
                     verticalAlignment = Alignment.CenterVertically
@@ -354,9 +445,49 @@ fun CreateReleaseDialog(
         },
         confirmButton = {
             Button(
-                onClick = { if (tag.isNotBlank()) onCreate(tag, title.ifBlank { tag }, notes, prerelease) },
-                enabled = tag.isNotBlank()
-            ) { Text("Publish") }
+                onClick = {
+                    if (tag.isNotBlank()) {
+                        onSave(tag.trim(), title.trim().ifBlank { tag.trim() }, notes, draft, prerelease, targetBranch)
+                    }
+                },
+                enabled = tag.isNotBlank(),
+                modifier = Modifier.testTag("release_save_confirm_btn")
+            ) {
+                Text(
+                    when {
+                        isEditing -> "Save Changes"
+                        draft -> "Save Draft"
+                        else -> "Publish Release"
+                    }
+                )
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+fun DeleteReleaseDialog(
+    release: GitHubRelease,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete Release ${release.tagName}?") },
+        text = {
+            Text(
+                "This deletes the GitHub release \"${release.name}\" and its ${release.assets.size} uploaded asset${if (release.assets.size == 1) "" else "s"}. The Git tag itself remains untouched on GitHub."
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.testTag("delete_release_confirm_btn")
+            ) {
+                Text("Delete Release")
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )

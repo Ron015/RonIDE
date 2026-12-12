@@ -10,7 +10,7 @@ enum class CodeLanguage(
     val lineComment: String = "//",
     val commentSuffix: String = ""
 ) {
-    HTML("HTML", "HTML", listOf("html", "htm", "xhtml"), "<!--", "-->"),
+    HTML("HTML", "HTML", listOf("html", "htm", "xhtml", "astro"), "<!--", "-->"),
     CSS("CSS", "CSS", listOf("css"), "/*", "*/"),
     SCSS("SCSS / Sass", "SCSS", listOf("scss", "sass", "less"), "//"),
     JAVASCRIPT("JavaScript", "JS", listOf("js", "mjs", "cjs"), "//"),
@@ -19,50 +19,76 @@ enum class CodeLanguage(
     TSX("React TSX", "TSX", listOf("tsx"), "//"),
     VUE("Vue SFC", "VUE", listOf("vue"), "<!--", "-->"),
     SVELTE("Svelte", "SVLT", listOf("svelte"), "<!--", "-->"),
-    JSON("JSON", "JSON", listOf("json", "jsonc", "geojson"), "//"),
-    XML("XML", "XML", listOf("xml", "plist", "xaml", "csproj", "gradle"), "<!--", "-->"),
+    JSON("JSON", "JSON", listOf("json", "jsonc", "geojson", "arb", "webmanifest"), "//"),
+    XML("XML", "XML", listOf("xml", "plist", "xaml", "csproj", "fsproj", "vbproj", "props", "targets", "pom", "xsl", "xslt", "xsd", "manifest"), "<!--", "-->"),
     SVG("SVG", "SVG", listOf("svg"), "<!--", "-->"),
-    MARKDOWN("Markdown", "MD", listOf("md", "markdown", "mdx"), "<!--", "-->"),
+    MARKDOWN("Markdown", "MD", listOf("md", "markdown", "mdx", "mdown", "mkd"), "<!--", "-->"),
     YAML("YAML", "YAML", listOf("yml", "yaml"), "#"),
-    TOML("TOML", "TOML", listOf("toml"), "#"),
-    INI("INI / Config", "INI", listOf("ini", "cfg", "conf", "properties", "env"), "#"),
-    PYTHON("Python", "PY", listOf("py", "pyw", "pyi"), "#"),
-    JAVA("Java", "JAVA", listOf("java"), "//"),
+    TOML("TOML", "TOML", listOf("toml", "lock"), "#"),
+    INI("INI / Config", "CONF", listOf("ini", "cfg", "conf", "properties", "env", "pro", "editorconfig", "gitconfig", "npmrc", "yarnrc"), "#"),
+    PYTHON("Python", "PY", listOf("py", "pyw", "pyi", "pyx"), "#"),
+    JAVA("Java", "JAVA", listOf("java", "aidl"), "//"),
     KOTLIN("Kotlin", "KT", listOf("kt", "kts"), "//"),
+    GROOVY("Groovy / Gradle", "GRDL", listOf("groovy", "gradle", "gvy", "gy"), "//"),
     C("C", "C", listOf("c", "h"), "//"),
-    CPP("C++", "C++", listOf("cpp", "cc", "cxx", "hpp", "hh", "hxx"), "//"),
-    CSHARP("C#", "C#", listOf("cs"), "//"),
-    GO("Go", "GO", listOf("go"), "//"),
+    CPP("C++", "C++", listOf("cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino", "cu"), "//"),
+    CSHARP("C#", "C#", listOf("cs", "csx"), "//"),
+    GO("Go", "GO", listOf("go", "mod", "sum"), "//"),
     RUST("Rust", "RS", listOf("rs"), "//"),
     SWIFT("Swift", "SWFT", listOf("swift"), "//"),
     DART("Dart", "DART", listOf("dart"), "//"),
-    PHP("PHP", "PHP", listOf("php", "phtml"), "//"),
-    RUBY("Ruby", "RB", listOf("rb", "rake", "gemspec"), "#"),
-    SQL("SQL", "SQL", listOf("sql", "psql", "sqlite"), "--"),
+    OBJC("Objective-C", "OBJC", listOf("m", "mm"), "//"),
+    PHP("PHP", "PHP", listOf("php", "phtml", "blade"), "//"),
+    RUBY("Ruby", "RB", listOf("rb", "rake", "gemspec", "ru"), "#"),
+    PERL("Perl", "PL", listOf("pl", "pm", "t"), "#"),
+    SQL("SQL", "SQL", listOf("sql", "psql", "sqlite", "ddl", "dml"), "--"),
     GRAPHQL("GraphQL", "GQL", listOf("graphql", "gql"), "#"),
-    SHELL("Shell / Bash", "SH", listOf("sh", "bash", "zsh", "fish"), "#"),
-    POWERSHELL("PowerShell", "PS1", listOf("ps1", "psm1"), "#"),
+    SHELL("Shell / Bash", "SH", listOf("sh", "bash", "zsh", "fish", "ksh", "csh", "awk"), "#"),
+    BATCH("Batch / CMD", "BAT", listOf("bat", "cmd"), "REM "),
+    POWERSHELL("PowerShell", "PS1", listOf("ps1", "psm1", "psd1"), "#"),
     LUA("Lua", "LUA", listOf("lua"), "--"),
     R("R", "R", listOf("r", "rmd"), "#"),
-    SCALA("Scala", "SCAL", listOf("scala", "sc"), "//"),
+    SCALA("Scala", "SCAL", listOf("scala", "sc", "sbt"), "//"),
     ELIXIR("Elixir", "EX", listOf("ex", "exs"), "#"),
-    DOCKERFILE("Dockerfile", "DOCK", listOf("dockerfile"), "#"),
-    MAKEFILE("Makefile", "MAKE", listOf("mk", "makefile"), "#"),
+    HASKELL("Haskell", "HS", listOf("hs", "lhs"), "--"),
+    CLOJURE("Clojure", "CLJ", listOf("clj", "cljs", "cljc", "edn"), ";;"),
+    ZIG("Zig", "ZIG", listOf("zig", "zon"), "//"),
+    PROTO("Protobuf", "PROT", listOf("proto"), "//"),
+    TERRAFORM("Terraform / HCL", "HCL", listOf("tf", "tfvars", "hcl"), "#"),
+    CMAKE("CMake", "CMK", listOf("cmake"), "#"),
+    ASM("Assembly", "ASM", listOf("asm", "s", "nasm", "inc"), ";"),
+    TEX("LaTeX", "TEX", listOf("tex", "sty", "cls", "bib"), "%"),
+    CSV("CSV / TSV", "CSV", listOf("csv", "tsv"), "#"),
+    DOCKERFILE("Dockerfile", "DOCK", listOf("dockerfile", "containerfile"), "#"),
+    MAKEFILE("Makefile", "MAKE", listOf("mk", "makefile", "just"), "#"),
     DIFF("Diff / Patch", "DIFF", listOf("diff", "patch"), "#"),
-    PLAIN_TEXT("Plain Text", "TXT", listOf("txt", "log", "gitignore", "dockerignore"), "#");
+    PLAIN_TEXT("Plain Text", "TXT", listOf("txt", "log"), "#");
 
     companion object {
         fun fromFileName(name: String): CodeLanguage {
-            val lower = name.lowercase()
+            val base = name.substringAfterLast('/').substringAfterLast('\\')
+            val lower = base.lowercase()
             when {
-                lower == "dockerfile" || lower.startsWith("dockerfile.") -> return DOCKERFILE
-                lower == "makefile" || lower == "gnumakefile" -> return MAKEFILE
-                lower == ".gitignore" || lower == ".dockerignore" -> return PLAIN_TEXT
-                lower == ".env" || lower.startsWith(".env.") -> return INI
-                lower == ".bashrc" || lower == ".zshrc" || lower == ".profile" -> return SHELL
-                lower == "gemfile" || lower == "rakefile" -> return RUBY
-                lower == "cargo.toml" || lower == "pyproject.toml" -> return TOML
-                lower == "package.json" || lower == "tsconfig.json" -> return JSON
+                lower == "dockerfile" || lower.startsWith("dockerfile.") || lower == "containerfile" -> return DOCKERFILE
+                lower == "makefile" || lower == "gnumakefile" || lower == "justfile" -> return MAKEFILE
+                lower == "cmakelists.txt" -> return CMAKE
+                lower == "build.gradle.kts" || lower == "settings.gradle.kts" || lower.endsWith(".gradle.kts") -> return KOTLIN
+                lower == "build.gradle" || lower == "settings.gradle" || lower == "jenkinsfile" -> return GROOVY
+                lower == ".gitignore" || lower == ".dockerignore" || lower == ".npmignore" ||
+                    lower == ".editorconfig" || lower == ".gitattributes" || lower == ".gitconfig" ||
+                    lower == ".env" || lower.startsWith(".env.") || lower == "gradle.properties" ||
+                    lower == "local.properties" || lower == "proguard-rules.pro" -> return INI
+                lower == ".bashrc" || lower == ".zshrc" || lower == ".profile" ||
+                    lower == ".bash_profile" || lower == "gradlew" -> return SHELL
+                lower == "gemfile" || lower == "rakefile" || lower == "podfile" ||
+                    lower == "fastfile" || lower == "appfile" || lower == "vagrantfile" -> return RUBY
+                lower == "cargo.toml" || lower == "cargo.lock" || lower == "pyproject.toml" ||
+                    lower == "poetry.lock" -> return TOML
+                lower == "package.json" || lower == "tsconfig.json" || lower == "composer.json" ||
+                    lower == ".eslintrc" || lower == ".prettierrc" || lower == ".babelrc" -> return JSON
+                lower == "build" || lower == "workspace" || lower == "build.bazel" -> return PYTHON
+                lower == "procfile" -> return YAML
+                lower == "readme" || lower == "changelog" || lower == "license" -> return MARKDOWN
             }
             val ext = lower.substringAfterLast('.', "")
             if (ext.isEmpty() || ext == lower) return PLAIN_TEXT
@@ -220,7 +246,9 @@ data class SearchMatch(
     val lineNumber: Int,
     val lineText: String,
     val matchStart: Int,
-    val matchEnd: Int
+    val matchEnd: Int,
+    val previewMatchStart: Int = 0,
+    val previewMatchEnd: Int = 0
 )
 
 @Immutable
@@ -433,6 +461,17 @@ data class GitHubIssue(
 )
 
 @Immutable
+data class GitHubReleaseAsset(
+    val id: Long,
+    val name: String,
+    val sizeBytes: Long,
+    val downloadCount: Int,
+    val contentType: String,
+    val downloadUrl: String,
+    val updatedAt: String
+)
+
+@Immutable
 data class GitHubRelease(
     val id: Long,
     val tagName: String,
@@ -442,7 +481,35 @@ data class GitHubRelease(
     val isDraft: Boolean,
     val author: String,
     val publishedAt: String,
-    val htmlUrl: String
+    val htmlUrl: String,
+    val targetCommitish: String = "",
+    val uploadUrl: String = "",
+    val createdAt: String = "",
+    val assets: List<GitHubReleaseAsset> = emptyList()
+)
+
+enum class FileClipboardMode {
+    COPY,
+    MOVE
+}
+
+@Immutable
+data class FileClipboardState(
+    val mode: FileClipboardMode,
+    val paths: List<String>
+)
+
+@Immutable
+data class FilePropertiesInfo(
+    val relativePath: String,
+    val absolutePath: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val itemCount: Int,
+    val lineCount: Int,
+    val lastModifiedMs: Long,
+    val languageLabel: String
 )
 
 @Immutable
@@ -547,6 +614,12 @@ sealed interface WorkspaceOverlay {
         val returnToHub: Boolean = false
     ) : WorkspaceOverlay
     @Immutable data class RevisionDiff(val revision: LocalFileRevision, val currentContent: String) : WorkspaceOverlay
+    @Immutable data class FileCompare(
+        val leftPath: String,
+        val leftContent: String,
+        val rightPath: String,
+        val rightContent: String
+    ) : WorkspaceOverlay
     @Immutable data object LocalHistory : WorkspaceOverlay
     @Immutable data object GitHubHub : WorkspaceOverlay
     @Immutable data object Settings : WorkspaceOverlay

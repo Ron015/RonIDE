@@ -1,9 +1,14 @@
 package com.ronide.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,28 +23,35 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Cancel
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Commit
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Publish
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.RocketLaunch
@@ -58,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +80,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +91,8 @@ import com.ronide.data.git.GitHubApiClient
 import com.ronide.data.model.GitHubIssue
 import com.ronide.data.model.GitHubMergeMethod
 import com.ronide.data.model.GitHubPullRequest
+import com.ronide.data.model.GitHubRelease
+import com.ronide.data.model.GitHubReleaseAsset
 import com.ronide.data.model.GitHubRemoteCommit
 import com.ronide.data.model.GitHubRepoItem
 import com.ronide.data.model.GitHubWorkflowRun
@@ -116,13 +134,31 @@ fun GitHubHubScreen(
     onCreateIssue: (title: String, body: String) -> Unit,
     onToggleIssueState: (GitHubIssue) -> Unit,
     onCommentIssue: (Int, String) -> Unit,
-    onCreateRelease: (tag: String, title: String, notes: String, prerelease: Boolean) -> Unit,
+    onCreateRelease: (tag: String, title: String, notes: String, draft: Boolean, prerelease: Boolean, targetBranch: String) -> Unit,
+    onUpdateRelease: (releaseId: Long, tag: String, title: String, notes: String, draft: Boolean, prerelease: Boolean, targetBranch: String) -> Unit,
+    onPublishDraftRelease: (GitHubRelease) -> Unit,
+    onDeleteRelease: (Long) -> Unit,
+    onGenerateReleaseNotes: (tag: String, targetBranch: String, onResult: (String, String) -> Unit) -> Unit,
+    onUploadReleaseAsset: (GitHubRelease, Uri) -> Unit,
+    onDeleteReleaseAsset: (Long) -> Unit,
     onPublishActiveFileAsGist: (description: String, isPublic: Boolean) -> Unit
 ) {
     BackHandler(onBack = onBack)
     val palette = LocalSyntaxPalette.current
-    val tabs = listOf("Accounts", "Repos", "PRs", "Workflows", "Commits", "Issues", "Releases & Gists")
-    var selectedTab by remember { mutableIntStateOf(if (hubState.accounts.isEmpty()) 0 else 1) }
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val tabs = listOf("Accounts", "Repos", "PRs", "Workflows", "Commits", "Issues", "Releases", "Gists")
+    var selectedTab by remember {
+        mutableIntStateOf(
+            if (hubState.initialTab in tabs.indices) hubState.initialTab
+            else if (hubState.accounts.isEmpty()) 0 else 1
+        )
+    }
+    LaunchedEffect(hubState.initialTab) {
+        if (hubState.initialTab in tabs.indices) {
+            selectedTab = hubState.initialTab
+        }
+    }
 
     var showAddAccountDialog by remember { mutableStateOf(false) }
     var showCreateRepoDialog by remember { mutableStateOf(false) }
@@ -131,8 +167,21 @@ fun GitHubHubScreen(
     var showCreateIssueDialog by remember { mutableStateOf(false) }
     var commentTargetIssue by remember { mutableStateOf<GitHubIssue?>(null) }
     var showCreateReleaseDialog by remember { mutableStateOf(false) }
+    var editingRelease by remember { mutableStateOf<GitHubRelease?>(null) }
+    var deleteTargetRelease by remember { mutableStateOf<GitHubRelease?>(null) }
+    var uploadTargetRelease by remember { mutableStateOf<GitHubRelease?>(null) }
     var showCreateGistDialog by remember { mutableStateOf(false) }
     var repoSearch by remember { mutableStateOf("") }
+
+    val assetPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val rel = uploadTargetRelease
+        uploadTargetRelease = null
+        if (uri != null && rel != null) {
+            onUploadReleaseAsset(rel, uri)
+        }
+    }
 
     val parsedRemote = remember(gitState.remoteUrl) { GitHubApiClient.parseOwnerRepo(gitState.remoteUrl) }
 
@@ -636,20 +685,42 @@ fun GitHubHubScreen(
                     }
                 }
 
-                // 6: Releases & Gists
-                else -> {
+                // 6: GitHub Release Management
+                6 -> {
+                    val latestReleaseId = remember(hubState.releases) {
+                        hubState.releases.firstOrNull { !it.isDraft && !it.isPrerelease }?.id
+                    }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         item {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Releases (${hubState.releases.size})", style = MaterialTheme.typography.titleSmall, color = palette.accent, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "GitHub Releases (${hubState.releases.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.accent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = parsedRemote?.let { "${it.first}/${it.second} • Create, edit, publish & upload assets" }
+                                            ?: "Link a GitHub repository to manage releases",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.gutterText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Button(
                                     onClick = { showCreateReleaseDialog = true },
                                     enabled = parsedRemote != null,
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color(0xFF062033)),
-                                    modifier = Modifier.height(34.dp)
+                                    modifier = Modifier.height(36.dp).testTag("gh_new_release_btn")
                                 ) {
                                     Icon(Icons.Rounded.NewReleases, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
@@ -657,43 +728,72 @@ fun GitHubHubScreen(
                                 }
                             }
                         }
-                        if (hubState.releases.isEmpty()) {
-                            item { EmptyHubCard("No releases published yet for this repository.") }
+
+                        if (parsedRemote == null) {
+                            item {
+                                EmptyHubCard("Link a GitHub repository in Repos or Git panel to create and manage GitHub Releases.")
+                            }
+                        } else if (hubState.releases.isEmpty()) {
+                            item {
+                                EmptyHubCard("No releases published yet for ${parsedRemote.first}/${parsedRemote.second}. Tap New Release to create a tag, auto-generate notes, and upload APK/ZIP assets.")
+                            }
                         } else {
                             items(hubState.releases, key = { it.id }) { rel ->
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(palette.surfaceElevated)
-                                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        HubTagPill(rel.tagName, palette.runGreen)
-                                        Text(rel.name, style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
-                                        if (rel.isPrerelease) HubTagPill("PRE", Color(0xFFFBBF24))
-                                    }
-                                    if (rel.body.isNotBlank()) {
-                                        Text(rel.body, style = MaterialTheme.typography.bodySmall, color = palette.gutterText, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    Text("By @${rel.author} • ${rel.publishedAt}", style = MaterialTheme.typography.labelSmall, color = palette.gutterText)
-                                }
+                                ReleaseManagerCard(
+                                    release = rel,
+                                    isLatest = rel.id == latestReleaseId,
+                                    isUploadingAsset = hubState.uploadingReleaseId == rel.id,
+                                    onEdit = { editingRelease = rel },
+                                    onPublishDraft = { onPublishDraftRelease(rel) },
+                                    onUploadAsset = {
+                                        uploadTargetRelease = rel
+                                        assetPickerLauncher.launch(arrayOf("*/*"))
+                                    },
+                                    onOpenInBrowser = {
+                                        if (rel.htmlUrl.isNotBlank()) {
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                                            }
+                                        }
+                                    },
+                                    onDelete = { deleteTargetRelease = rel },
+                                    onDownloadAsset = { asset ->
+                                        if (asset.downloadUrl.isNotBlank()) {
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(asset.downloadUrl)))
+                                            }
+                                        }
+                                    },
+                                    onCopyAssetUrl = { asset ->
+                                        if (asset.downloadUrl.isNotBlank()) {
+                                            clipboard.setText(AnnotatedString(asset.downloadUrl))
+                                        }
+                                    },
+                                    onDeleteAsset = { asset -> onDeleteReleaseAsset(asset.id) }
+                                )
                             }
                         }
+                    }
+                }
 
+                // 7: GitHub Gists
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         item {
-                            Spacer(Modifier.height(6.dp))
-                            HorizontalDivider(color = palette.borderSubtle)
-                            Spacer(Modifier.height(6.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text("GitHub Gists (${hubState.gists.size})", style = MaterialTheme.typography.titleSmall, color = palette.accent, fontWeight = FontWeight.Bold)
                                 Button(
                                     onClick = { showCreateGistDialog = true },
                                     enabled = activeFileName != null,
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.runGreen, contentColor = Color(0xFF042F1E)),
-                                    modifier = Modifier.height(34.dp)
+                                    modifier = Modifier.height(34.dp).testTag("gh_share_gist_btn")
                                 ) {
                                     Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
@@ -701,28 +801,40 @@ fun GitHubHubScreen(
                                 }
                             }
                         }
-                        items(hubState.gists, key = { it.id }) { gist ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(palette.surfaceElevated)
-                                    .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = if (gist.isPublic) Icons.Rounded.Public else Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    tint = palette.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(gist.files.joinToString(", ").ifBlank { gist.id }, style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
-                                    if (gist.description.isNotBlank()) {
-                                        Text(gist.description, style = MaterialTheme.typography.labelSmall, color = palette.gutterText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (hubState.gists.isEmpty()) {
+                            item { EmptyHubCard("No Gists loaded yet. Select a GitHub account and tap Refresh, or share the active file as a Gist.") }
+                        } else {
+                            items(hubState.gists, key = { it.id }) { gist ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.surfaceElevated)
+                                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (gist.htmlUrl.isNotBlank()) {
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(gist.htmlUrl)))
+                                                }
+                                            }
+                                        }
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (gist.isPublic) Icons.Rounded.Public else Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(gist.files.joinToString(", ").ifBlank { gist.id }, style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
+                                        if (gist.description.isNotBlank()) {
+                                            Text(gist.description, style = MaterialTheme.typography.labelSmall, color = palette.gutterText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open Gist", tint = palette.gutterText, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
@@ -798,11 +910,40 @@ fun GitHubHubScreen(
     }
 
     if (showCreateReleaseDialog) {
-        CreateReleaseDialog(
+        ReleaseEditorDialog(
+            editingRelease = null,
+            branches = hubState.remoteBranches,
+            defaultBranch = gitState.currentBranch.ifBlank { "main" },
+            onGenerateNotes = onGenerateReleaseNotes,
             onDismiss = { showCreateReleaseDialog = false },
-            onCreate = { tag, title, notes, pre ->
-                onCreateRelease(tag, title, notes, pre)
+            onSave = { tag, title, notes, draft, pre, targetBranch ->
+                onCreateRelease(tag, title, notes, draft, pre, targetBranch)
                 showCreateReleaseDialog = false
+            }
+        )
+    }
+
+    editingRelease?.let { rel ->
+        ReleaseEditorDialog(
+            editingRelease = rel,
+            branches = hubState.remoteBranches,
+            defaultBranch = rel.targetCommitish.ifBlank { gitState.currentBranch.ifBlank { "main" } },
+            onGenerateNotes = onGenerateReleaseNotes,
+            onDismiss = { editingRelease = null },
+            onSave = { tag, title, notes, draft, pre, targetBranch ->
+                onUpdateRelease(rel.id, tag, title, notes, draft, pre, targetBranch)
+                editingRelease = null
+            }
+        )
+    }
+
+    deleteTargetRelease?.let { rel ->
+        DeleteReleaseDialog(
+            release = rel,
+            onDismiss = { deleteTargetRelease = null },
+            onConfirm = {
+                onDeleteRelease(rel.id)
+                deleteTargetRelease = null
             }
         )
     }
@@ -816,6 +957,233 @@ fun GitHubHubScreen(
                 showCreateGistDialog = false
             }
         )
+    }
+}
+
+@Composable
+private fun ReleaseManagerCard(
+    release: GitHubRelease,
+    isLatest: Boolean,
+    isUploadingAsset: Boolean,
+    onEdit: () -> Unit,
+    onPublishDraft: () -> Unit,
+    onUploadAsset: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    onDelete: () -> Unit,
+    onDownloadAsset: (GitHubReleaseAsset) -> Unit,
+    onCopyAssetUrl: (GitHubReleaseAsset) -> Unit,
+    onDeleteAsset: (GitHubReleaseAsset) -> Unit
+) {
+    val palette = LocalSyntaxPalette.current
+    var notesExpanded by remember(release.id) { mutableStateOf(false) }
+    val totalDownloads = remember(release.assets) { release.assets.sumOf { it.downloadCount } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.surfaceElevated)
+            .border(
+                width = 1.dp,
+                color = when {
+                    isLatest -> palette.runGreen.copy(alpha = 0.55f)
+                    release.isDraft -> Color(0xFFFBBF24).copy(alpha = 0.45f)
+                    else -> palette.borderSubtle
+                },
+                shape = RoundedCornerShape(12.dp)
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            HubTagPill(release.tagName.ifBlank { "untagged" }, palette.accent)
+            if (isLatest) HubTagPill("LATEST", palette.runGreen)
+            if (release.isDraft) HubTagPill("DRAFT", Color(0xFFFBBF24))
+            if (release.isPrerelease) HubTagPill("PRE-RELEASE", Color(0xFFA78BFA))
+            Spacer(Modifier.weight(1f))
+            if (release.targetCommitish.isNotBlank()) {
+                Text(
+                    text = release.targetCommitish,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.gutterText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Text(
+            text = release.name.ifBlank { release.tagName },
+            style = MaterialTheme.typography.titleSmall,
+            color = palette.textPrimary,
+            fontWeight = FontWeight.Bold
+        )
+
+        val metaParts = buildList {
+            if (release.author.isNotBlank()) add("@${release.author}")
+            if (release.publishedAt.isNotBlank()) add(release.publishedAt)
+            if (totalDownloads > 0) add("$totalDownloads downloads")
+        }
+        if (metaParts.isNotEmpty()) {
+            Text(
+                text = metaParts.joinToString(" • "),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.gutterText
+            )
+        }
+
+        if (release.body.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.editorBg.copy(alpha = 0.55f))
+                    .clickable { notesExpanded = !notesExpanded }
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = release.body,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textPrimary.copy(alpha = 0.88f),
+                    maxLines = if (notesExpanded) Int.MAX_VALUE else 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (release.body.length > 180 || release.body.count { it == '\n' } >= 4) {
+                    Text(
+                        text = if (notesExpanded) "Show less" else "Show full release notes",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.accent,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // Action row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (release.isDraft) {
+                Button(
+                    onClick = onPublishDraft,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.runGreen, contentColor = Color(0xFF042F1E)),
+                    modifier = Modifier.height(34.dp).testTag("gh_release_publish_${release.id}")
+                ) {
+                    Icon(Icons.Rounded.Publish, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Publish", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            OutlinedButton(
+                onClick = onEdit,
+                modifier = Modifier.height(34.dp).testTag("gh_release_edit_${release.id}")
+            ) {
+                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Edit", style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = onUploadAsset,
+                enabled = !isUploadingAsset && release.uploadUrl.isNotBlank(),
+                modifier = Modifier.height(34.dp).testTag("gh_release_upload_asset_${release.id}")
+            ) {
+                Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (isUploadingAsset) "Uploading..." else "Upload Asset", style = MaterialTheme.typography.labelSmall)
+            }
+            if (release.htmlUrl.isNotBlank()) {
+                OutlinedButton(
+                    onClick = onOpenInBrowser,
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Open", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(34.dp).testTag("gh_release_delete_${release.id}")
+            ) {
+                Icon(Icons.Rounded.Delete, contentDescription = "Delete release", tint = palette.diffRemoveText, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        if (isUploadingAsset) {
+            FlatLoadingBar(color = palette.accent)
+        }
+
+        // Assets list
+        if (release.assets.isNotEmpty()) {
+            HorizontalDivider(color = palette.borderSubtle)
+            Text(
+                text = "Assets (${release.assets.size})",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+                fontWeight = FontWeight.Bold
+            )
+            release.assets.forEach { asset ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.editorBg.copy(alpha = 0.6f))
+                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AttachFile,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = asset.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${formatFileByteSize(asset.sizeBytes)} • ${asset.downloadCount} downloads",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.gutterText
+                        )
+                    }
+                    IconButton(
+                        onClick = { onDownloadAsset(asset) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = "Download asset", tint = palette.runGreen, modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(
+                        onClick = { onCopyAssetUrl(asset) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy asset URL", tint = palette.accent, modifier = Modifier.size(15.dp))
+                    }
+                    IconButton(
+                        onClick = { onDeleteAsset(asset) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Delete asset", tint = palette.diffRemoveText, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+        }
     }
 }
 

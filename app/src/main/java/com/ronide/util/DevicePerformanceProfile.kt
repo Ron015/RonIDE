@@ -38,7 +38,7 @@ object DevicePerformanceProfile {
     }
 
     val maxSyntaxHighlightChars: Int
-        get() = if (isLowEndDevice) 9_000 else 20_000
+        get() = if (isLowEndDevice) 65_000 else 180_000
 
     val maxDiagnosticsChars: Int
         get() = if (isLowEndDevice) 35_000 else 80_000

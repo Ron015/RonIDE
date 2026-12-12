@@ -483,19 +483,285 @@ class ProjectFileRepository(private val context: Context) {
 
     suspend fun duplicateFile(projectId: String, relativePath: String): String? = withContext(Dispatchers.IO) {
         val source = resolveProjectFile(projectId, relativePath) ?: return@withContext null
-        if (!source.exists() || !source.isFile) return@withContext null
-        val base = source.nameWithoutExtension
-        val ext = source.extension
-        var idx = 1
-        var dest: File
-        do {
-            val candidate = if (ext.isNotEmpty()) "${base}_copy$idx.$ext" else "${base}_copy$idx"
-            dest = File(source.parentFile, candidate)
-            idx++
-        } while (dest.exists())
-        source.copyTo(dest)
+        if (!source.exists()) return@withContext null
+        val parent = source.parentFile ?: return@withContext null
+        val dest = generateNonCollidingDest(parent, source.name, isDirectory = source.isDirectory)
+        if (source.isDirectory) {
+            source.copyRecursively(dest, overwrite = false)
+        } else {
+            source.copyTo(dest)
+        }
         val root = getProjectDir(projectId)
         dest.relativeTo(root).path.replace(File.separatorChar, '/')
+    }
+
+    suspend fun copyFilesOrFolders(
+        projectId: String,
+        sourcePaths: List<String>,
+        targetFolderPath: String
+    ): List<String> = withContext(Dispatchers.IO) {
+        val root = getProjectDir(projectId)
+        val targetDir = resolveTargetDirectory(projectId, targetFolderPath) ?: return@withContext emptyList()
+        val targetCanonical = targetDir.canonicalPath
+        val createdPaths = mutableListOf<String>()
+        val filteredSources = pruneNestedSelectionPaths(sourcePaths)
+
+        for (rel in filteredSources) {
+            val source = resolveProjectFile(projectId, rel) ?: continue
+            if (!source.exists()) continue
+            val srcCanonical = source.canonicalPath
+            if (source.isDirectory && (targetCanonical == srcCanonical || targetCanonical.startsWith("$srcCanonical${File.separator}"))) {
+                continue
+            }
+            val dest = generateNonCollidingDest(targetDir, source.name, isDirectory = source.isDirectory)
+            val ok = runCatching {
+                if (source.isDirectory) {
+                    source.copyRecursively(dest, overwrite = false)
+                } else {
+                    source.copyTo(dest, overwrite = false)
+                    true
+                }
+            }.getOrDefault(false)
+            if (ok) {
+                createdPaths.add(dest.relativeTo(root).path.replace(File.separatorChar, '/'))
+            }
+        }
+        createdPaths
+    }
+
+    suspend fun moveFilesOrFolders(
+        projectId: String,
+        sourcePaths: List<String>,
+        targetFolderPath: String
+    ): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val root = getProjectDir(projectId)
+        val targetDir = resolveTargetDirectory(projectId, targetFolderPath) ?: return@withContext emptyList()
+        val targetCanonical = targetDir.canonicalPath
+        val movedPairs = mutableListOf<Pair<String, String>>()
+        val filteredSources = pruneNestedSelectionPaths(sourcePaths)
+
+        for (rel in filteredSources) {
+            val source = resolveProjectFile(projectId, rel) ?: continue
+            if (!source.exists()) continue
+            val srcCanonical = source.canonicalPath
+            val srcParentCanonical = source.parentFile?.canonicalPath.orEmpty()
+            if (srcParentCanonical == targetCanonical) continue
+            if (source.isDirectory && (targetCanonical == srcCanonical || targetCanonical.startsWith("$srcCanonical${File.separator}"))) {
+                continue
+            }
+            val dest = generateNonCollidingDest(targetDir, source.name, isDirectory = source.isDirectory)
+            val moved = source.renameTo(dest) || runCatching {
+                val copied = if (source.isDirectory) {
+                    source.copyRecursively(dest, overwrite = false)
+                } else {
+                    source.copyTo(dest, overwrite = false)
+                    true
+                }
+                if (copied) source.deleteRecursively() else false
+            }.getOrDefault(false)
+            if (moved) {
+                val newRel = dest.relativeTo(root).path.replace(File.separatorChar, '/')
+                movedPairs.add(rel to newRel)
+            }
+        }
+        movedPairs
+    }
+
+    suspend fun zipItemsToArchive(
+        projectId: String,
+        sourcePaths: List<String>,
+        targetFolderPath: String,
+        archiveFileName: String
+    ): String? = withContext(Dispatchers.IO) {
+        val root = getProjectDir(projectId)
+        val targetDir = resolveTargetDirectory(projectId, targetFolderPath) ?: return@withContext null
+        val safeName = archiveFileName.trim()
+            .replace('/', '_')
+            .replace('\\', '_')
+            .ifBlank { "archive.zip" }
+            .let { if (it.lowercase().endsWith(".zip")) it else "$it.zip" }
+        val destZip = generateNonCollidingDest(targetDir, safeName, isDirectory = false)
+        val destCanonical = destZip.canonicalPath
+        val filteredSources = pruneNestedSelectionPaths(sourcePaths)
+        if (filteredSources.isEmpty()) return@withContext null
+
+        var entriesAdded = 0
+        runCatching {
+            ZipOutputStream(BufferedOutputStream(destZip.outputStream())).use { zos ->
+                val seenEntries = HashSet<String>()
+                fun addFileToZip(file: File, entryPath: String) {
+                    if (file.canonicalPath == destCanonical) return
+                    val normalized = entryPath.replace(File.separatorChar, '/').trimStart('/')
+                    if (normalized.isEmpty()) return
+                    if (file.isDirectory) {
+                        val dirEntry = if (normalized.endsWith("/")) normalized else "$normalized/"
+                        if (seenEntries.add(dirEntry)) {
+                            zos.putNextEntry(ZipEntry(dirEntry))
+                            zos.closeEntry()
+                        }
+                        file.listFiles()?.forEach { child ->
+                            if (child.name !in IGNORED_NAMES) {
+                                addFileToZip(child, "$normalized/${child.name}")
+                            }
+                        }
+                    } else if (file.isFile) {
+                        if (seenEntries.add(normalized)) {
+                            zos.putNextEntry(ZipEntry(normalized))
+                            file.inputStream().use { input -> input.copyTo(zos) }
+                            zos.closeEntry()
+                            entriesAdded++
+                        }
+                    }
+                }
+
+                for (rel in filteredSources) {
+                    val src = resolveProjectFile(projectId, rel) ?: continue
+                    if (!src.exists()) continue
+                    addFileToZip(src, src.name)
+                }
+            }
+        }.onFailure {
+            destZip.delete()
+            return@withContext null
+        }
+
+        if (entriesAdded == 0 && !destZip.exists()) return@withContext null
+        destZip.relativeTo(root).path.replace(File.separatorChar, '/')
+    }
+
+    suspend fun unzipArchive(
+        projectId: String,
+        zipRelativePath: String,
+        targetFolderPath: String
+    ): Int = withContext(Dispatchers.IO) {
+        val zipFile = resolveProjectFile(projectId, zipRelativePath) ?: return@withContext 0
+        if (!zipFile.exists() || !zipFile.isFile) return@withContext 0
+        val targetDir = resolveTargetDirectory(projectId, targetFolderPath) ?: return@withContext 0
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val canonicalTarget = targetDir.canonicalPath
+        var extractedCount = 0
+
+        runCatching {
+            ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zis ->
+                var entry: ZipEntry? = zis.nextEntry
+                while (entry != null) {
+                    val cleanName = sanitizeRelativePath(entry.name)
+                    if (cleanName.isNotEmpty() && !cleanName.startsWith("__MACOSX")) {
+                        val outFile = File(targetDir, cleanName)
+                        val outCanonical = outFile.canonicalPath
+                        if (outCanonical == canonicalTarget || outCanonical.startsWith("$canonicalTarget${File.separator}")) {
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                outFile.parentFile?.mkdirs()
+                                outFile.outputStream().use { out -> zis.copyTo(out) }
+                                extractedCount++
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        extractedCount
+    }
+
+    suspend fun listAllFolderPaths(projectId: String): List<String> = withContext(Dispatchers.IO) {
+        val root = getProjectDir(projectId)
+        if (!root.exists()) return@withContext emptyList()
+        val folders = ArrayList<String>(64)
+        fun walk(dir: File, depth: Int) {
+            if (depth > MAX_TREE_DEPTH || folders.size >= 1000) return
+            dir.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name !in IGNORED_NAMES && f.name !in HEAVY_SKIP_DIRS) {
+                    folders.add(f.relativeTo(root).path.replace(File.separatorChar, '/'))
+                    walk(f, depth + 1)
+                }
+            }
+        }
+        walk(root, 0)
+        folders.sorted()
+    }
+
+    suspend fun getFileProperties(
+        projectId: String,
+        relativePath: String
+    ): com.ronide.data.model.FilePropertiesInfo? = withContext(Dispatchers.IO) {
+        val target = resolveProjectFile(projectId, relativePath) ?: return@withContext null
+        if (!target.exists()) return@withContext null
+        var totalSize = 0L
+        var count = 0
+        var lines = 0
+        if (target.isDirectory) {
+            fun measure(dir: File, depth: Int) {
+                if (depth > MAX_TREE_DEPTH || count > 20_000) return
+                dir.listFiles()?.forEach { child ->
+                    if (child.name in IGNORED_NAMES) return@forEach
+                    count++
+                    if (child.isDirectory) {
+                        measure(child, depth + 1)
+                    } else {
+                        totalSize += child.length()
+                    }
+                }
+            }
+            measure(target, 0)
+        } else {
+            totalSize = target.length()
+            count = 1
+            if (totalSize <= 2_000_000L) {
+                lines = runCatching {
+                    target.bufferedReader().useLines { seq -> seq.count() }
+                }.getOrDefault(0)
+            }
+        }
+        com.ronide.data.model.FilePropertiesInfo(
+            relativePath = relativePath,
+            absolutePath = target.absolutePath,
+            name = target.name,
+            isDirectory = target.isDirectory,
+            sizeBytes = totalSize,
+            itemCount = count,
+            lineCount = lines,
+            lastModifiedMs = target.lastModified(),
+            languageLabel = if (target.isDirectory) "Folder" else CodeLanguage.fromFileName(target.name).displayName
+        )
+    }
+
+    private fun resolveTargetDirectory(projectId: String, targetFolderPath: String): File? {
+        val root = getProjectDir(projectId)
+        val clean = sanitizeRelativePath(targetFolderPath)
+        val dir = if (clean.isEmpty()) root else File(root, clean)
+        if (!dir.canonicalPath.startsWith(root.canonicalPath)) return null
+        if (!dir.exists()) dir.mkdirs()
+        return if (dir.isDirectory) dir else null
+    }
+
+    private fun generateNonCollidingDest(parent: File, originalName: String, isDirectory: Boolean): File {
+        val direct = File(parent, originalName)
+        if (!direct.exists()) return direct
+        val base = if (isDirectory) originalName else originalName.substringBeforeLast('.', originalName)
+        val ext = if (!isDirectory && originalName.contains('.')) originalName.substringAfterLast('.') else ""
+        var idx = 1
+        while (true) {
+            val suffix = if (idx == 1) "_copy" else "_copy$idx"
+            val candidate = if (ext.isNotEmpty()) "$base$suffix.$ext" else "$base$suffix"
+            val f = File(parent, candidate)
+            if (!f.exists()) return f
+            idx++
+        }
+    }
+
+    private fun pruneNestedSelectionPaths(paths: List<String>): List<String> {
+        val normalized = paths.map { sanitizeRelativePath(it) }.filter { it.isNotEmpty() }.distinct().sortedBy { it.length }
+        val result = mutableListOf<String>()
+        for (p in normalized) {
+            if (result.none { parent -> p.startsWith("$parent/") }) {
+                result.add(p)
+            }
+        }
+        return result
     }
 
     suspend fun deleteFileOrFolder(projectId: String, relativePath: String): Boolean = withContext(Dispatchers.IO) {
@@ -528,38 +794,59 @@ class ProjectFileRepository(private val context: Context) {
         projectId: String,
         query: String,
         caseSensitive: Boolean,
-        useRegex: Boolean
+        useRegex: Boolean,
+        wholeWord: Boolean = false,
+        includeGlob: String = "",
+        excludeGlob: String = ""
     ): List<SearchMatch> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         val files = listAllRelativeFiles(projectId)
-        val regex = try {
-            val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-            if (useRegex) Regex(query, options) else Regex(Regex.escape(query), options)
-        } catch (_: Exception) {
-            return@withContext emptyList()
-        }
+        val regex = buildSearchRegex(query, caseSensitive, useRegex, wholeWord) ?: return@withContext emptyList()
+        val includeMatchers = parseGlobPatterns(includeGlob)
+        val excludeMatchers = parseGlobPatterns(excludeGlob)
 
         val matches = mutableListOf<SearchMatch>()
         for (relPath in files) {
+            if (!matchesPathFilters(relPath, includeMatchers, excludeMatchers)) continue
             val file = resolveProjectFile(projectId, relPath) ?: continue
             if (file.length() > 512_000) continue
             val lines = runCatching { file.readLines() }.getOrNull() ?: continue
             lines.forEachIndexed { index, line ->
-                val found = regex.find(line)
-                if (found != null) {
+                for (found in regex.findAll(line)) {
+                    val rawStart = found.range.first
+                    val rawEnd = found.range.last + 1
+                    if (rawEnd <= rawStart) continue
+
+                    // Build a readable preview snippet centered around the match so long lines still show the match
+                    val leadingTrim = line.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+                    val windowStart = if (rawStart - leadingTrim <= 80) {
+                        leadingTrim
+                    } else {
+                        (rawStart - 28).coerceAtLeast(leadingTrim)
+                    }
+                    val windowEnd = (windowStart + 120).coerceAtMost(line.length)
+                    val prefixEllipsis = if (windowStart > leadingTrim) "…" else ""
+                    val previewText = prefixEllipsis + line.substring(windowStart, windowEnd)
+                    val pStart = (rawStart - windowStart + prefixEllipsis.length).coerceIn(0, previewText.length)
+                    val pEnd = (rawEnd - windowStart + prefixEllipsis.length).coerceIn(pStart, previewText.length)
+
                     matches.add(
                         SearchMatch(
                             relativePath = relPath,
                             fileName = file.name,
                             lineNumber = index + 1,
-                            lineText = line.trim().take(120),
-                            matchStart = found.range.first,
-                            matchEnd = found.range.last + 1
+                            lineText = previewText,
+                            matchStart = rawStart,
+                            matchEnd = rawEnd,
+                            previewMatchStart = pStart,
+                            previewMatchEnd = pEnd
                         )
                     )
+                    if (matches.size >= 500) break
                 }
+                if (matches.size >= 500) return@forEachIndexed
             }
-            if (matches.size >= 300) break
+            if (matches.size >= 500) break
         }
         matches
     }
@@ -569,28 +856,108 @@ class ProjectFileRepository(private val context: Context) {
         query: String,
         replacement: String,
         caseSensitive: Boolean,
-        useRegex: Boolean
+        useRegex: Boolean,
+        wholeWord: Boolean = false,
+        includeGlob: String = "",
+        excludeGlob: String = "",
+        preserveCase: Boolean = false
     ): Int = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext 0
-        val regex = try {
-            val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-            if (useRegex) Regex(query, options) else Regex(Regex.escape(query), options)
-        } catch (_: Exception) {
-            return@withContext 0
-        }
+        val regex = buildSearchRegex(query, caseSensitive, useRegex, wholeWord) ?: return@withContext 0
+        val includeMatchers = parseGlobPatterns(includeGlob)
+        val excludeMatchers = parseGlobPatterns(excludeGlob)
 
         var count = 0
         for (relPath in listAllRelativeFiles(projectId)) {
+            if (!matchesPathFilters(relPath, includeMatchers, excludeMatchers)) continue
             val file = resolveProjectFile(projectId, relPath) ?: continue
             if (file.length() > 512_000) continue
             val text = runCatching { file.readText() }.getOrNull() ?: continue
-            val foundCount = regex.findAll(text).count()
-            if (foundCount > 0) {
-                file.writeText(regex.replace(text, replacement))
-                count += foundCount
+            var fileHits = 0
+            val replaced = regex.replace(text) { m ->
+                fileHits++
+                if (preserveCase) applyPreservedCase(m.value, replacement) else replacement
+            }
+            if (fileHits > 0) {
+                file.writeText(replaced)
+                count += fileHits
             }
         }
         count
+    }
+
+    private fun buildSearchRegex(
+        query: String,
+        caseSensitive: Boolean,
+        useRegex: Boolean,
+        wholeWord: Boolean
+    ): Regex? {
+        return try {
+            val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+            val base = if (useRegex) query else Regex.escape(query)
+            val pattern = if (wholeWord) "\\b(?:$base)\\b" else base
+            Regex(pattern, options)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseGlobPatterns(raw: String): List<Regex> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { glob ->
+                runCatching {
+                    val sb = StringBuilder("^")
+                    if (!glob.contains('/')) sb.append("(?:.*/)?")
+                    var i = 0
+                    while (i < glob.length) {
+                        when (val c = glob[i]) {
+                            '*' -> {
+                                if (i + 1 < glob.length && glob[i + 1] == '*') {
+                                    sb.append(".*")
+                                    i++
+                                } else {
+                                    sb.append("[^/]*")
+                                }
+                            }
+                            '?' -> sb.append("[^/]")
+                            '.', '(', ')', '+', '|', '^', '$', '@', '%', '[', ']', '{', '}', '\\' -> {
+                                sb.append('\\').append(c)
+                            }
+                            else -> sb.append(c)
+                        }
+                        i++
+                    }
+                    sb.append("$")
+                    Regex(sb.toString(), RegexOption.IGNORE_CASE)
+                }.getOrNull()
+            }
+    }
+
+    private fun matchesPathFilters(
+        relPath: String,
+        includeMatchers: List<Regex>,
+        excludeMatchers: List<Regex>
+    ): Boolean {
+        if (includeMatchers.isNotEmpty() && includeMatchers.none { it.matches(relPath) }) {
+            return false
+        }
+        if (excludeMatchers.isNotEmpty() && excludeMatchers.any { it.matches(relPath) }) {
+            return false
+        }
+        return true
+    }
+
+    private fun applyPreservedCase(matched: String, replacement: String): String {
+        if (matched.isEmpty() || replacement.isEmpty()) return replacement
+        return when {
+            matched.all { !it.isLetter() || it.isUpperCase() } && matched.any { it.isLetter() } -> replacement.uppercase()
+            matched.all { !it.isLetter() || it.isLowerCase() } && matched.any { it.isLetter() } -> replacement.lowercase()
+            matched.first().isUpperCase() -> replacement.replaceFirstChar { it.uppercase() }
+            else -> replacement
+        }
     }
 
     suspend fun importSingleFile(projectId: String, uri: Uri, targetFolder: String = ""): String? = withContext(Dispatchers.IO) {
