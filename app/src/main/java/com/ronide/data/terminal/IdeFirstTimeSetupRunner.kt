@@ -117,8 +117,8 @@ object IdeFirstTimeSetupRunner {
             apt-get update -o Acquire::Retries=2 -o Dpkg::Progress-Fancy=0
             echo "__RONIDE_PHASE__:2:Upgrading installed packages..."
             apt-get upgrade -y -o Acquire::Retries=2 -o Dpkg::Progress-Fancy=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
-            echo "__RONIDE_PHASE__:3:Installing tur-repo repository..."
-            apt-get install -y -o Acquire::Retries=2 -o Dpkg::Progress-Fancy=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" tur-repo
+            echo "__RONIDE_PHASE__:3:Installing tur-repo and git..."
+            apt-get install -y -o Acquire::Retries=2 -o Dpkg::Progress-Fancy=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" tur-repo git
             echo "__RONIDE_PHASE__:4:Refreshing repository index..."
             apt-get update -o Acquire::Retries=2 -o Dpkg::Progress-Fancy=0
         """.trimIndent()

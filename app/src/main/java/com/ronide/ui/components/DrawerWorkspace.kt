@@ -1030,6 +1030,9 @@ private fun FilesExplorerPanel(
                         .fillMaxSize()
                         .horizontalScroll(hScrollState)
                 ) {
+                    val cutPathsSet = remember(fileClipboard) {
+                        if (fileClipboard?.mode == FileClipboardMode.MOVE) fileClipboard.paths.toHashSet() else emptySet()
+                    }
                     LazyColumn(
                         modifier = Modifier
                             .width(treeWidthDp)
@@ -1039,7 +1042,7 @@ private fun FilesExplorerPanel(
                         items(flattened, key = { it.relativePath }) { node ->
                             val isActiveFile = !node.isDirectory && node.relativePath == activeTabPath
                             val isChecked = node.relativePath in selectedPaths
-                            val isCutDimmed = fileClipboard?.mode == FileClipboardMode.MOVE && node.relativePath in fileClipboard.paths
+                            val isCutDimmed = node.relativePath in cutPathsSet
                             val guideColor = palette.borderSubtle.copy(alpha = 0.65f)
 
                             Row(

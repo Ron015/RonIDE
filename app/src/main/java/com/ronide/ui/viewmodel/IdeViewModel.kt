@@ -34,6 +34,7 @@ import com.ronide.data.model.FileNode
 import com.ronide.data.model.FilePropertiesInfo
 import com.ronide.data.model.GitCommit
 import com.ronide.data.model.GitFileChange
+import com.ronide.data.model.GitFileStatus
 import com.ronide.data.model.GitHubIssue
 import com.ronide.data.model.GitHubMergeMethod
 import com.ronide.data.model.GitHubPullRequest
@@ -1107,27 +1108,42 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteFileOrFolder(relativePath: String) {
         val projectId = _uiState.value.activeProject?.id ?: return
-        viewModelScope.launch {
-            val fileObj = fileRepository.resolveProjectFile(projectId, relativePath)
-            if (fileObj != null && fileObj.isFile) {
-                val backupContent = runCatching { fileObj.readText() }.getOrDefault("")
-                val revs = localHistoryStore.recordSnapshot(projectId, relativePath, backupContent, "Pre-Delete")
-                _uiState.update { it.copy(localRevisions = revs) }
+        val targets = setOf(relativePath)
+        // Optimistically remove immediately so the UI responds instantaneously with zero freeze
+        _uiState.update { state ->
+            val remaining = state.openTabs.filterNot {
+                it.relativePath == relativePath || it.relativePath.startsWith("$relativePath/")
             }
-            fileRepository.deleteFileOrFolder(projectId, relativePath)
-            _uiState.update { state ->
-                val remaining = state.openTabs.filterNot {
-                    it.relativePath == relativePath || it.relativePath.startsWith("$relativePath/")
+            state.copy(
+                fileTree = pruneTreeNodes(state.fileTree, targets),
+                openTabs = remaining,
+                activeTabPath = if (state.activeTabPath == relativePath || state.activeTabPath?.startsWith("$relativePath/") == true) {
+                    remaining.lastOrNull()?.relativePath
+                } else state.activeTabPath,
+                fileClipboard = state.fileClipboard?.let { clip ->
+                    val kept = clip.paths.filterNot { it == relativePath || it.startsWith("$relativePath/") }
+                    if (kept.isEmpty()) null else clip.copy(paths = kept)
                 }
-                state.copy(
-                    openTabs = remaining,
-                    activeTabPath = if (state.activeTabPath == relativePath || state.activeTabPath?.startsWith("$relativePath/") == true) {
-                        remaining.lastOrNull()?.relativePath
-                    } else state.activeTabPath
-                )
+            )
+        }
+        viewModelScope.launch {
+            val (deleted, updatedRevs) = withContext(Dispatchers.IO) {
+                var revs: List<LocalFileRevision>? = null
+                val fileObj = fileRepository.resolveProjectFile(projectId, relativePath)
+                if (fileObj != null && fileObj.isFile) {
+                    val backup = LocalHistoryStore.readSafeBackupText(fileObj)
+                    if (backup != null) {
+                        revs = localHistoryStore.recordSnapshot(projectId, relativePath, backup, "Pre-Delete")
+                    }
+                }
+                val ok = fileRepository.deleteFileOrFolder(projectId, relativePath)
+                ok to revs
+            }
+            if (updatedRevs != null) {
+                _uiState.update { it.copy(localRevisions = updatedRevs) }
             }
             refreshTreeAndGit()
-            showToast("Deleted $relativePath")
+            showToast(if (deleted) "Deleted $relativePath" else "Could not delete $relativePath")
         }
     }
 
@@ -1231,41 +1247,82 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun batchDeletePaths(paths: List<String>) {
         val projectId = _uiState.value.activeProject?.id ?: return
-        val cleaned = paths.distinct().filter { it.isNotBlank() }
-        if (cleaned.isEmpty()) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
-            var latestRevs = _uiState.value.localRevisions
-            var deletedCount = 0
-            for (rel in cleaned) {
-                val fileObj = fileRepository.resolveProjectFile(projectId, rel)
-                if (fileObj != null && fileObj.isFile) {
-                    val backup = runCatching { fileObj.readText() }.getOrDefault("")
-                    latestRevs = localHistoryStore.recordSnapshot(projectId, rel, backup, "Pre-Delete")
-                }
-                if (fileRepository.deleteFileOrFolder(projectId, rel)) {
-                    deletedCount++
-                }
+        val pruned = fileRepository.pruneNestedPaths(paths)
+        if (pruned.isEmpty()) return
+        val prunedSet = pruned.toHashSet()
+
+        // Optimistically remove all selected entries immediately so UI never appears frozen
+        _uiState.update { state ->
+            val remaining = state.openTabs.filterNot { tab ->
+                pruned.any { del -> tab.relativePath == del || tab.relativePath.startsWith("$del/") }
             }
-            _uiState.update { state ->
-                val remaining = state.openTabs.filterNot { tab ->
-                    cleaned.any { del -> tab.relativePath == del || tab.relativePath.startsWith("$del/") }
-                }
-                val activeStillPresent = remaining.any { it.relativePath == state.activeTabPath }
-                state.copy(
-                    localRevisions = latestRevs,
-                    openTabs = remaining,
-                    activeTabPath = if (activeStillPresent) state.activeTabPath else remaining.lastOrNull()?.relativePath,
-                    fileClipboard = state.fileClipboard?.let { clip ->
-                        val kept = clip.paths.filterNot { it in cleaned }
-                        if (kept.isEmpty()) null else clip.copy(paths = kept)
+            val activeStillPresent = remaining.any { it.relativePath == state.activeTabPath }
+            state.copy(
+                isBusy = true,
+                fileTree = pruneTreeNodes(state.fileTree, prunedSet),
+                openTabs = remaining,
+                activeTabPath = if (activeStillPresent) state.activeTabPath else remaining.lastOrNull()?.relativePath,
+                fileClipboard = state.fileClipboard?.let { clip ->
+                    val kept = clip.paths.filterNot { p ->
+                        pruned.any { del -> p == del || p.startsWith("$del/") }
                     }
-                )
-            }
-            refreshTreeAndGit()
-            _uiState.update { it.copy(isBusy = false) }
-            showToast("Deleted $deletedCount item${if (deletedCount == 1) "" else "s"}")
+                    if (kept.isEmpty()) null else clip.copy(paths = kept)
+                }
+            )
         }
+
+        viewModelScope.launch {
+            try {
+                val (deletedSet, latestRevs) = withContext(Dispatchers.IO) {
+                    // Safely back up only a bounded number of small non-binary text files in ONE single JSON write
+                    val backupItems = ArrayList<Triple<String, String, String>>()
+                    for (rel in pruned) {
+                        if (backupItems.size >= MAX_BATCH_DELETE_BACKUPS) break
+                        val fileObj = fileRepository.resolveProjectFile(projectId, rel) ?: continue
+                        if (fileObj.isFile) {
+                            val text = LocalHistoryStore.readSafeBackupText(fileObj) ?: continue
+                            backupItems.add(Triple(rel, text, "Pre-Delete"))
+                        }
+                    }
+                    val revs = if (backupItems.isNotEmpty()) {
+                        runCatching { localHistoryStore.recordSnapshotsBatch(projectId, backupItems) }.getOrNull()
+                    } else null
+
+                    val deleted = fileRepository.deleteFilesOrFolders(projectId, pruned)
+                    deleted to revs
+                }
+
+                if (latestRevs != null) {
+                    _uiState.update { it.copy(localRevisions = latestRevs) }
+                }
+                refreshTreeAndGit()
+                val count = deletedSet.size
+                showToast(
+                    if (count > 0) "Deleted $count item${if (count == 1) "" else "s"}"
+                    else "Could not delete selected items"
+                )
+            } catch (e: Exception) {
+                refreshTreeAndGit()
+                showToast("Delete failed: ${e.message ?: "unknown error"}")
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    private fun pruneTreeNodes(nodes: List<FileNode>, deletedPaths: Set<String>): List<FileNode> {
+        if (deletedPaths.isEmpty() || nodes.isEmpty()) return nodes
+        val out = ArrayList<FileNode>(nodes.size)
+        for (node in nodes) {
+            if (node.relativePath in deletedPaths) continue
+            if (node.isDirectory && node.children.isNotEmpty()) {
+                val nextChildren = pruneTreeNodes(node.children, deletedPaths)
+                out.add(if (nextChildren === node.children) node else node.copy(children = nextChildren))
+            } else {
+                out.add(node)
+            }
+        }
+        return out
     }
 
     fun zipFileItems(paths: List<String>, targetFolderPath: String, archiveName: String) {
@@ -3298,7 +3355,22 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openDiffViewer(change: GitFileChange) {
+        val projectId = _uiState.value.activeProject?.id
+        val needsLoad = projectId != null &&
+            ((change.status != GitFileStatus.ADDED && change.oldContent.isEmpty()) ||
+                (change.status != GitFileStatus.DELETED && change.newContent.isEmpty()))
         _uiState.update { it.copy(overlay = WorkspaceOverlay.DiffViewer(change)) }
+        if (needsLoad) {
+            viewModelScope.launch {
+                val hydrated = gitEngine.loadChangeContents(projectId, change)
+                _uiState.update { state ->
+                    val current = state.overlay as? WorkspaceOverlay.DiffViewer
+                    if (current != null && current.change.relativePath == change.relativePath) {
+                        state.copy(overlay = WorkspaceOverlay.DiffViewer(hydrated))
+                    } else state
+                }
+            }
+        }
     }
 
     fun openSettings() {
@@ -3498,5 +3570,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return text.length
+    }
+
+    companion object {
+        private const val MAX_BATCH_DELETE_BACKUPS = 25
     }
 }

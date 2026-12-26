@@ -158,12 +158,13 @@ internal class RealGitBackend(
         val tokens = raw.split('\u0000')
         val out = mutableListOf<GitFileChange>()
         var i = 0
+        var eagerCount = 0
         while (i < tokens.size) {
             val token = tokens[i++]
             if (token.length < 4) continue
             val x = token[0]
             val y = token[1]
-            var path = token.substring(3)
+            val path = token.substring(3)
             if ((x == 'R' || x == 'C' || y == 'R' || y == 'C') && i < tokens.size) {
                 // Skip original path token for rename/copy entries in -z format
                 i++
@@ -177,14 +178,16 @@ internal class RealGitBackend(
                 else -> GitFileStatus.MODIFIED
             }
             val isStaged = x != ' ' && x != '?'
+            val loadEager = eagerCount < MAX_EAGER_DIFF_FILES
+            if (loadEager) eagerCount++
             val diskFile = File(workTree, path)
 
             val oldContent = when {
-                status == GitFileStatus.ADDED || !hasHead -> ""
+                !loadEager || status == GitFileStatus.ADDED || !hasHead -> ""
                 else -> readHeadBlobTextForUi(cli, path)
             }
             val newContent = when {
-                status == GitFileStatus.DELETED || !diskFile.isFile -> ""
+                !loadEager || status == GitFileStatus.DELETED || !diskFile.isFile -> ""
                 else -> readDiskFileTextForUi(diskFile)
             }
             out.add(
@@ -217,29 +220,32 @@ internal class RealGitBackend(
 
         val allPaths = (headTree.keys + workingFiles.keys).sorted()
         val changes = mutableListOf<GitFileChange>()
+        var eagerCount = 0
         for (path in allPaths) {
             if (shouldAlwaysSkipPath(path)) continue
             val headEntry = headTree[path]
             val diskFile = workingFiles[path]
             when {
                 headEntry == null && diskFile != null -> {
+                    val loadEager = eagerCount++ < MAX_EAGER_DIFF_FILES
                     changes.add(
                         GitFileChange(
                             relativePath = path,
                             status = GitFileStatus.ADDED,
                             isStaged = path in stagedPaths,
                             oldContent = "",
-                            newContent = readDiskFileTextForUi(diskFile)
+                            newContent = if (loadEager) readDiskFileTextForUi(diskFile) else ""
                         )
                     )
                 }
                 headEntry != null && diskFile == null -> {
+                    val loadEager = eagerCount++ < MAX_EAGER_DIFF_FILES
                     changes.add(
                         GitFileChange(
                             relativePath = path,
                             status = GitFileStatus.DELETED,
                             isStaged = path in stagedPaths,
-                            oldContent = readObjectTextForUi(headEntry.second),
+                            oldContent = if (loadEager) readObjectTextForUi(headEntry.second) else "",
                             newContent = ""
                         )
                     )
@@ -247,13 +253,14 @@ internal class RealGitBackend(
                 headEntry != null && diskFile != null -> {
                     val diskSha = runCatching { store.computeFileBlobSha(diskFile) }.getOrNull()
                     if (diskSha != null && !diskSha.equals(headEntry.second, ignoreCase = true)) {
+                        val loadEager = eagerCount++ < MAX_EAGER_DIFF_FILES
                         changes.add(
                             GitFileChange(
                                 relativePath = path,
                                 status = GitFileStatus.MODIFIED,
                                 isStaged = path in stagedPaths,
-                                oldContent = readObjectTextForUi(headEntry.second),
-                                newContent = readDiskFileTextForUi(diskFile)
+                                oldContent = if (loadEager) readObjectTextForUi(headEntry.second) else "",
+                                newContent = if (loadEager) readDiskFileTextForUi(diskFile) else ""
                             )
                         )
                     }
@@ -294,6 +301,26 @@ internal class RealGitBackend(
             cursor = c.parents.firstOrNull()
         }
         return out
+    }
+
+    fun loadChangeContents(change: GitFileChange): GitFileChange {
+        val cli = resolveGitBinary()
+        val diskFile = File(workTree, change.relativePath)
+        val oldContent = if (change.status == GitFileStatus.ADDED) {
+            ""
+        } else if (cli != null) {
+            readHeadBlobTextForUi(cli, change.relativePath)
+        } else {
+            val headSha = store.readHeadCommitSha()
+            val blobSha = store.flattenCommitTree(headSha)[change.relativePath]?.second
+            if (blobSha != null) readObjectTextForUi(blobSha) else ""
+        }
+        val newContent = if (change.status == GitFileStatus.DELETED || !diskFile.isFile) {
+            ""
+        } else {
+            readDiskFileTextForUi(diskFile)
+        }
+        return change.copy(oldContent = oldContent, newContent = newContent)
     }
 
     fun toggleStage(relativePath: String) {
@@ -868,6 +895,7 @@ internal class RealGitBackend(
         private const val MAX_WALK_DEPTH = 16
         private const val MAX_WORKTREE_FILES = 15_000
         private const val MAX_DIFF_TEXT_BYTES = 512_000
+        private const val MAX_EAGER_DIFF_FILES = 40
 
         private val ALWAYS_IGNORED_NAMES = setOf(
             ProjectFileRepository.GIT_DIR,

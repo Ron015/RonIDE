@@ -768,11 +768,63 @@ class ProjectFileRepository(private val context: Context) {
         return result
     }
 
+    fun pruneNestedPaths(paths: List<String>): List<String> = pruneNestedSelectionPaths(paths)
+
     suspend fun deleteFileOrFolder(projectId: String, relativePath: String): Boolean = withContext(Dispatchers.IO) {
         val target = resolveProjectFile(projectId, relativePath) ?: return@withContext false
-        if (!target.exists()) return@withContext false
-        target.deleteRecursively()
+        if (!target.exists() && !isSymbolicLinkCompat(target)) return@withContext false
+        deleteEntrySafely(target)
     }
+
+    suspend fun deleteFilesOrFolders(projectId: String, relativePaths: List<String>): Set<String> =
+        withContext(Dispatchers.IO) {
+            val pruned = pruneNestedSelectionPaths(relativePaths)
+            if (pruned.isEmpty()) return@withContext emptySet()
+            val deleted = linkedSetOf<String>()
+            for (rel in pruned) {
+                val target = resolveProjectFile(projectId, rel) ?: continue
+                if (!target.exists() && !isSymbolicLinkCompat(target)) continue
+                if (deleteEntrySafely(target)) {
+                    deleted.add(rel)
+                }
+            }
+            deleted
+        }
+
+    private fun isSymbolicLinkCompat(file: File): Boolean = runCatching {
+        if (file.parentFile == null) return@runCatching false
+        val canonicalParent = file.parentFile!!.canonicalFile
+        val canonicalWithName = File(canonicalParent, file.name)
+        canonicalWithName.canonicalPath != canonicalWithName.absolutePath
+    }.getOrDefault(false)
+
+    private fun deleteEntrySafely(root: File): Boolean = runCatching {
+        if (!root.isDirectory || isSymbolicLinkCompat(root)) {
+            return@runCatching root.delete()
+        }
+        // Iterative post-order traversal avoids stack overflow on deeply nested folders
+        val stack = ArrayDeque<File>()
+        val postOrder = ArrayList<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            postOrder.add(current)
+            if (current.isDirectory && !isSymbolicLinkCompat(current)) {
+                val children = current.listFiles() ?: continue
+                for (child in children) {
+                    if (child.isDirectory && !isSymbolicLinkCompat(child)) {
+                        stack.addLast(child)
+                    } else {
+                        runCatching { child.delete() }
+                    }
+                }
+            }
+        }
+        for (i in postOrder.indices.reversed()) {
+            runCatching { postOrder[i].delete() }
+        }
+        !root.exists()
+    }.getOrDefault(false)
 
     suspend fun listAllRelativeFiles(projectId: String): List<String> = withContext(Dispatchers.IO) {
         val root = getProjectDir(projectId)

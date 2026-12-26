@@ -360,7 +360,7 @@ class TermuxSessionManager(
         val key = "first_open_apt_upgrade_done_v3"
         if (prefs.getBoolean(key, false)) return
         prefs.edit().putBoolean(key, true).apply()
-        runCommandInActiveSession("apt update && apt upgrade -y && apt install -y tur-repo && apt update", workingDir)
+        runCommandInActiveSession("apt update && apt upgrade -y && apt install -y tur-repo git && apt update", workingDir)
     }
 
     fun sendCtrlC() {

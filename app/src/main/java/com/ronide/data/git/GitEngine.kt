@@ -277,6 +277,11 @@ class GitEngine(
         commitRes.map { loadRepoState(projectId) }
     }
 
+    suspend fun loadChangeContents(projectId: String, change: GitFileChange): GitFileChange =
+        withContext(Dispatchers.IO) {
+            backend(projectId).loadChangeContents(change)
+        }
+
     suspend fun getCommitFileDiffs(projectId: String, commit: GitCommit): List<LocalCommitFileDiff> =
         withContext(Dispatchers.IO) {
             backend(projectId).getCommitDiffs(commit.hash)

@@ -258,4 +258,42 @@ class RealGitBackendTest {
         assertEquals("CLI commit", afterSnap.commits[0].message)
         assertNotNull(afterSnap.headSha)
     }
+
+    @Test
+    fun safeBackupText_skipsBinaryAndOversizedFiles() {
+        val smallText = File(tempDir, "small.kt").apply { writeText("fun ok() = 1\n") }
+        val binaryFile = File(tempDir, "app.apk").apply { writeBytes(byteArrayOf(0x50, 0x4B, 0x00, 0x04)) }
+        val hugeFile = File(tempDir, "huge.log").apply { writeBytes(ByteArray(300 * 1024) { 'A'.code.toByte() }) }
+
+        assertEquals("fun ok() = 1\n", com.ronide.data.git.LocalHistoryStore.readSafeBackupText(smallText))
+        assertEquals(null, com.ronide.data.git.LocalHistoryStore.readSafeBackupText(binaryFile))
+        assertEquals(null, com.ronide.data.git.LocalHistoryStore.readSafeBackupText(hugeFile))
+    }
+
+    @Test
+    fun manyDeletedFiles_loadFastAndHydrateDiffLazily() {
+        val pure = pureBackend()
+        pure.initRepo()
+        for (i in 1..55) {
+            File(tempDir, "file_%02d.txt".format(i)).writeText("content $i\n")
+        }
+        pure.commit("Seed 55 files", "Dev").getOrThrow()
+
+        // Delete all 55 files externally
+        for (i in 1..55) {
+            File(tempDir, "file_%02d.txt".format(i)).delete()
+        }
+
+        val snap = pure.loadSnapshot()
+        assertEquals(55, snap.changes.size)
+        // Only the first 40 files load diff content eagerly
+        val eagerLoaded = snap.changes.count { it.oldContent.isNotEmpty() }
+        assertEquals(40, eagerLoaded)
+
+        // Any lazily skipped file hydrates cleanly on demand
+        val last = snap.changes.last()
+        assertEquals("", last.oldContent)
+        val hydrated = pure.loadChangeContents(last)
+        assertEquals("content 55\n", hydrated.oldContent)
+    }
 }
