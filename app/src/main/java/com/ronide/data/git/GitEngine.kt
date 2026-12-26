@@ -23,7 +23,6 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
@@ -76,6 +75,9 @@ class GitEngine(
             .build()
     }
 
+    private fun backend(projectId: String): RealGitBackend =
+        RealGitBackend(fileRepo.getProjectDir(projectId))
+
     private fun gitRootDir(projectId: String): File =
         File(fileRepo.getProjectDir(projectId), ProjectFileRepository.GIT_DIR)
 
@@ -83,20 +85,15 @@ class GitEngine(
         File(gitRootDir(projectId), "ronide")
 
     private fun headFile(projectId: String): File = File(gitDir(projectId), "HEAD.json")
-    private fun commitsFile(projectId: String): File = File(gitDir(projectId), "commits.json")
-    private fun branchesFile(projectId: String): File = File(gitDir(projectId), "branches.json")
-    private fun stagedFile(projectId: String): File = File(gitDir(projectId), "staged.json")
     private fun stashesFile(projectId: String): File = File(gitDir(projectId), "stashes.json")
     private fun stashTreeFile(projectId: String, stashId: String): File =
         File(File(gitDir(projectId), "stashes").apply { mkdirs() }, "$stashId.json")
-
-    private fun snapshotDir(projectId: String, commitHash: String): File =
-        File(File(gitDir(projectId), "snapshots"), commitHash)
 
     private fun migrateLegacyGitIfNeeded(projectId: String) {
         val projectDir = fileRepo.getProjectDir(projectId)
         val ronideDir = gitDir(projectId)
         val targetHead = headFile(projectId)
+        val repoBackend = backend(projectId)
 
         // 1. Migrate legacy .spck_git -> .git/ronide
         val legacyDir = File(projectDir, ProjectFileRepository.LEGACY_GIT_DIR)
@@ -108,146 +105,126 @@ class GitEngine(
             }
         }
 
-        // 2. If official .git exists from an external Git client without RonIDE metadata, seed it from .git/HEAD & .git/config
-        val gRoot = gitRootDir(projectId)
-        if (!targetHead.exists() && gRoot.exists() && gRoot.isDirectory) {
-            val stdHead = File(gRoot, "HEAD")
-            val stdConfig = File(gRoot, "config")
-            if (stdHead.exists() || stdConfig.exists()) {
-                runCatching {
-                    val branch = if (stdHead.exists()) {
-                        val raw = stdHead.readText().trim()
-                        if (raw.startsWith("ref: refs/heads/")) raw.removePrefix("ref: refs/heads/").trim()
-                        else "main"
-                    } else "main"
-                    val remoteUrl = parseOriginUrlFromGitConfig(stdConfig)
-                    ronideDir.mkdirs()
-                    File(ronideDir, "snapshots").mkdirs()
-                    targetHead.writeText(
-                        JSONObject().apply {
-                            put("branch", branch.ifBlank { "main" })
-                            put("remoteUrl", remoteUrl)
-                            put("lastSyncedRemoteSha", "")
-                            put("lastPushedCommitHash", "")
-                        }.toString()
-                    )
-                    if (!branchesFile(projectId).exists()) {
-                        branchesFile(projectId).writeText(JSONObject().apply { put(branch.ifBlank { "main" }, "") }.toString())
-                    }
-                    if (!commitsFile(projectId).exists()) commitsFile(projectId).writeText("[]")
-                    if (!stagedFile(projectId).exists()) stagedFile(projectId).writeText("[]")
-                    if (!stashesFile(projectId).exists()) stashesFile(projectId).writeText("[]")
-                }
+        // 2. If legacy RonIDE metadata exists without a real .git/HEAD repo, upgrade to real .git
+        if (targetHead.exists() && !repoBackend.isInitialized()) {
+            runCatching {
+                val meta = JSONObject(targetHead.readText())
+                val branch = meta.optString("branch", "main").ifBlank { "main" }
+                val remoteUrl = meta.optString("remoteUrl", "")
+                repoBackend.initRepo(remoteUrl = remoteUrl, defaultBranch = branch)
+            }
+        }
+
+        // 3. If official .git exists from an external Git client without RonIDE metadata, seed only sync metadata
+        if (!targetHead.exists() && repoBackend.isInitialized()) {
+            runCatching {
+                val branch = repoBackend.store.readCurrentBranch()
+                val remoteUrl = repoBackend.store.readRemoteOriginUrl()
+                val remoteTrackingSha = repoBackend.store.resolveRef("refs/remotes/origin/$branch").orEmpty()
+                ronideDir.mkdirs()
+                targetHead.writeText(
+                    JSONObject().apply {
+                        put("branch", branch.ifBlank { "main" })
+                        put("remoteUrl", remoteUrl)
+                        put("lastSyncedRemoteSha", remoteTrackingSha)
+                        put("lastPushedCommitHash", remoteTrackingSha)
+                    }.toString()
+                )
+                if (!stashesFile(projectId).exists()) stashesFile(projectId).writeText("[]")
             }
         }
     }
 
-    private fun parseOriginUrlFromGitConfig(configFile: File): String {
-        if (!configFile.exists()) return ""
-        return runCatching {
-            var inOrigin = false
-            for (rawLine in configFile.readLines()) {
-                val line = rawLine.trim()
-                if (line.startsWith("[")) {
-                    inOrigin = line.equals("[remote \"origin\"]", ignoreCase = true)
-                    continue
-                }
-                if (inOrigin && line.startsWith("url", ignoreCase = true) && line.contains("=")) {
-                    return@runCatching line.substringAfter("=").trim()
-                }
-            }
-            ""
-        }.getOrDefault("")
+    private fun readMetaJson(projectId: String): JSONObject {
+        val f = headFile(projectId)
+        return if (f.isFile) runCatching { JSONObject(f.readText()) }.getOrDefault(JSONObject())
+        else JSONObject()
     }
 
-    private fun computeAheadCount(
-        headCommitHash: String,
-        lastPushedCommitHash: String,
-        commits: List<GitCommit>,
-        currentBranch: String
-    ): Int {
-        if (headCommitHash.isBlank()) return 0
-        if (headCommitHash == lastPushedCommitHash) return 0
-        val byHash = commits.associateBy { it.hash }
-        var count = 0
-        var cursor = headCommitHash
-        val visited = HashSet<String>()
-        while (cursor.isNotBlank() && cursor != lastPushedCommitHash && visited.add(cursor)) {
-            count++
-            val c = byHash[cursor] ?: break
-            cursor = c.parentHash
+    private fun writeMetaJson(projectId: String, json: JSONObject) {
+        val f = headFile(projectId)
+        f.parentFile?.mkdirs()
+        f.writeText(json.toString())
+    }
+
+    private fun currentHeadCommitHash(projectId: String): String {
+        val repoBackend = backend(projectId)
+        if (!repoBackend.isInitialized()) return ""
+        return repoBackend.loadSnapshot().headSha
+    }
+
+    private fun readLastPushedCommitHash(projectId: String): String =
+        readMetaJson(projectId).optString("lastPushedCommitHash", "")
+
+    private fun saveLastSyncedState(projectId: String, sha: String?, pushedCommitHash: String?) {
+        val headJson = readMetaJson(projectId)
+        if (sha != null && sha.isNotBlank()) {
+            headJson.put("lastSyncedRemoteSha", sha)
         }
-        if (count == 0 && commits.any { it.branch == currentBranch }) return 1
-        return count
+        if (pushedCommitHash != null) {
+            headJson.put("lastPushedCommitHash", pushedCommitHash)
+        }
+        writeMetaJson(projectId, headJson)
     }
 
     suspend fun loadRepoState(projectId: String): GitRepoState = withContext(Dispatchers.IO) {
         migrateLegacyGitIfNeeded(projectId)
-        val gDir = gitDir(projectId)
-        if (!gDir.exists() || !headFile(projectId).exists()) {
+        val repoBackend = backend(projectId)
+        if (!repoBackend.isInitialized()) {
             return@withContext GitRepoState(isInitialized = false)
         }
 
-        val headJson = runCatching { JSONObject(headFile(projectId).readText()) }.getOrNull()
-            ?: return@withContext GitRepoState(isInitialized = false)
-        val currentBranch = headJson.optString("branch", "main").ifBlank { "main" }
-        var remoteUrl = headJson.optString("remoteUrl", "")
-        if (remoteUrl.isBlank()) {
-            val discovered = parseOriginUrlFromGitConfig(File(gitRootDir(projectId), "config"))
-            if (discovered.isNotBlank()) {
-                remoteUrl = discovered
-                headJson.put("remoteUrl", discovered)
-                runCatching { headFile(projectId).writeText(headJson.toString()) }
-            }
+        val snap = repoBackend.loadSnapshot()
+        val headJson = readMetaJson(projectId)
+        val savedRemoteUrl = headJson.optString("remoteUrl", "")
+        val remoteUrl = snap.remoteUrl.ifBlank { savedRemoteUrl }
+
+        // Keep lightweight metadata synchronized with real .git config
+        if (snap.remoteUrl.isNotBlank() && snap.remoteUrl != savedRemoteUrl) {
+            headJson.put("remoteUrl", snap.remoteUrl)
+            headJson.put("branch", snap.branch)
+            writeMetaJson(projectId, headJson)
         }
-        val lastSyncedSha = headJson.optString("lastSyncedRemoteSha", "")
-        val lastPushedCommitHash = headJson.optString("lastPushedCommitHash", "")
 
-        val branchesJson = if (branchesFile(projectId).exists()) {
-            runCatching { JSONObject(branchesFile(projectId).readText()) }.getOrDefault(JSONObject())
-        } else JSONObject().apply { put(currentBranch, "") }
-
-        val branchNames = branchesJson.keys().asSequence().toList().sorted()
-        val headCommitHash = branchesJson.optString(currentBranch, "")
-
-        val stagedPaths = readStagedSet(projectId)
-        val commits = readCommits(projectId)
-        val stashes = readStashes(projectId)
-        val changes = computeChanges(projectId, headCommitHash, stagedPaths)
-        val aheadCount = computeAheadCount(headCommitHash, lastPushedCommitHash, commits, currentBranch)
+        val remoteTrackingSha = repoBackend.store.resolveRef("refs/remotes/origin/${snap.branch}").orEmpty()
+        val lastSyncedSha = headJson.optString("lastSyncedRemoteSha", "").ifBlank { remoteTrackingSha }
+        val lastPushedCommitHash = headJson.optString("lastPushedCommitHash", "").ifBlank { remoteTrackingSha }
+        val aheadCount = when {
+            snap.headSha.isBlank() -> 0
+            lastPushedCommitHash.isNotBlank() -> repoBackend.computeAheadCount(snap.headSha, lastPushedCommitHash)
+            remoteUrl.isNotBlank() -> repoBackend.computeAheadCount(snap.headSha, "")
+            else -> 0
+        }
 
         GitRepoState(
             isInitialized = true,
-            currentBranch = currentBranch,
-            branches = branchNames.ifEmpty { listOf(currentBranch) },
+            currentBranch = snap.branch,
+            branches = snap.branches.ifEmpty { listOf(snap.branch) },
             remoteUrl = remoteUrl,
             lastSyncedRemoteSha = lastSyncedSha,
             aheadCount = aheadCount,
             hasUnpushedCommits = aheadCount > 0,
-            changes = changes,
-            commits = commits,
-            stashes = stashes
+            changes = snap.changes,
+            commits = snap.commits,
+            stashes = readStashes(projectId)
         )
     }
 
     suspend fun initRepo(projectId: String, remoteUrl: String = ""): GitRepoState = withContext(Dispatchers.IO) {
+        val repoBackend = backend(projectId)
+        repoBackend.initRepo(remoteUrl = remoteUrl.trim(), defaultBranch = "main")
         val gDir = gitDir(projectId)
         gDir.mkdirs()
-        File(gDir, "snapshots").mkdirs()
 
-        val headJson = JSONObject().apply {
-            put("branch", "main")
-            put("remoteUrl", remoteUrl.trim())
-            put("lastSyncedRemoteSha", "")
-            put("lastPushedCommitHash", "")
-        }
-        headFile(projectId).writeText(headJson.toString())
-
-        if (!branchesFile(projectId).exists()) {
-            branchesFile(projectId).writeText(JSONObject().apply { put("main", "") }.toString())
-        }
-        if (!commitsFile(projectId).exists()) commitsFile(projectId).writeText("[]")
-        if (!stagedFile(projectId).exists()) stagedFile(projectId).writeText("[]")
+        writeMetaJson(
+            projectId,
+            JSONObject().apply {
+                put("branch", repoBackend.store.readCurrentBranch())
+                put("remoteUrl", remoteUrl.trim())
+                put("lastSyncedRemoteSha", "")
+                put("lastPushedCommitHash", "")
+            }
+        )
         if (!stashesFile(projectId).exists()) stashesFile(projectId).writeText("[]")
         loadRepoState(projectId)
     }
@@ -255,8 +232,11 @@ class GitEngine(
     suspend fun setRemoteUrl(projectId: String, remoteUrl: String, remoteSha: String? = null): GitRepoState =
         withContext(Dispatchers.IO) {
             val trimmed = remoteUrl.trim()
-            if (!headFile(projectId).exists()) initRepo(projectId, trimmed)
-            val headJson = JSONObject(headFile(projectId).readText())
+            val repoBackend = backend(projectId)
+            if (!repoBackend.isInitialized()) initRepo(projectId, trimmed)
+            else repoBackend.setRemoteUrl(trimmed)
+
+            val headJson = readMetaJson(projectId)
             val previousUrl = headJson.optString("remoteUrl", "")
             headJson.put("remoteUrl", trimmed)
             if (remoteSha != null) {
@@ -265,59 +245,22 @@ class GitEngine(
                 headJson.put("lastSyncedRemoteSha", "")
                 headJson.put("lastPushedCommitHash", "")
             }
-            headFile(projectId).writeText(headJson.toString())
+            writeMetaJson(projectId, headJson)
             loadRepoState(projectId)
         }
 
-    private fun saveLastSyncedState(projectId: String, sha: String?, pushedCommitHash: String?) {
-        if (!headFile(projectId).exists()) return
-        val headJson = JSONObject(headFile(projectId).readText())
-        if (sha != null && sha.isNotBlank()) {
-            headJson.put("lastSyncedRemoteSha", sha)
-        }
-        if (pushedCommitHash != null) {
-            headJson.put("lastPushedCommitHash", pushedCommitHash)
-        }
-        headFile(projectId).writeText(headJson.toString())
-    }
-
-    private fun currentHeadCommitHash(projectId: String): String {
-        if (!headFile(projectId).exists() || !branchesFile(projectId).exists()) return ""
-        return runCatching {
-            val branch = JSONObject(headFile(projectId).readText()).optString("branch", "main")
-            JSONObject(branchesFile(projectId).readText()).optString(branch, "")
-        }.getOrDefault("")
-    }
-
-    private fun readLastPushedCommitHash(projectId: String): String {
-        if (!headFile(projectId).exists()) return ""
-        return runCatching {
-            JSONObject(headFile(projectId).readText()).optString("lastPushedCommitHash", "")
-        }.getOrDefault("")
-    }
-
     suspend fun toggleStage(projectId: String, relativePath: String): GitRepoState = withContext(Dispatchers.IO) {
-        val staged = readStagedSet(projectId).toMutableSet()
-        if (relativePath in staged) staged.remove(relativePath) else staged.add(relativePath)
-        writeStagedSet(projectId, staged)
+        backend(projectId).toggleStage(relativePath)
         loadRepoState(projectId)
     }
 
     suspend fun stageAll(projectId: String, stage: Boolean): GitRepoState = withContext(Dispatchers.IO) {
-        val currentState = loadRepoState(projectId)
-        val staged = if (stage) currentState.changes.map { it.relativePath }.toSet() else emptySet()
-        writeStagedSet(projectId, staged)
+        backend(projectId).stageAll(stage)
         loadRepoState(projectId)
     }
 
     suspend fun discardChange(projectId: String, change: GitFileChange): GitRepoState = withContext(Dispatchers.IO) {
-        when (change.status) {
-            GitFileStatus.ADDED -> fileRepo.deleteFileOrFolder(projectId, change.relativePath)
-            GitFileStatus.MODIFIED, GitFileStatus.DELETED -> fileRepo.writeFile(projectId, change.relativePath, change.oldContent)
-        }
-        val staged = readStagedSet(projectId).toMutableSet()
-        staged.remove(change.relativePath)
-        writeStagedSet(projectId, staged)
+        backend(projectId).discardChange(change.relativePath, change.status)
         loadRepoState(projectId)
     }
 
@@ -326,98 +269,54 @@ class GitEngine(
         message: String,
         authorName: String
     ): Result<GitRepoState> = withContext(Dispatchers.IO) {
-        val trimmed = message.trim()
-        if (trimmed.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Commit message cannot be empty"))
-
-        val state = loadRepoState(projectId)
-        if (!state.isInitialized) return@withContext Result.failure(IllegalStateException("Repository not initialized"))
-
-        val toCommit = state.changes.filter { it.isStaged }.ifEmpty { state.changes }
-        if (toCommit.isEmpty()) return@withContext Result.failure(IllegalStateException("No changes to commit"))
-
-        val branchesJson = JSONObject(branchesFile(projectId).readText())
-        val parentHash = branchesJson.optString(state.currentBranch, "")
-        val baseSnapshot = readSnapshotMap(projectId, parentHash).toMutableMap()
-
-        for (change in toCommit) {
-            when (change.status) {
-                GitFileStatus.DELETED -> baseSnapshot.remove(change.relativePath)
-                GitFileStatus.ADDED, GitFileStatus.MODIFIED -> baseSnapshot[change.relativePath] = change.newContent
-            }
+        val repoBackend = backend(projectId)
+        if (!repoBackend.isInitialized()) {
+            return@withContext Result.failure(IllegalStateException("Repository not initialized"))
         }
-
-        val timestamp = System.currentTimeMillis()
-        val hash = sha1Short("$parentHash|$trimmed|$authorName|$timestamp|${baseSnapshot.size}")
-        writeSnapshotMap(projectId, hash, baseSnapshot)
-
-        branchesJson.put(state.currentBranch, hash)
-        branchesFile(projectId).writeText(branchesJson.toString())
-
-        val commit = GitCommit(
-            hash = hash,
-            message = trimmed,
-            author = authorName.ifBlank { "Developer" },
-            timestamp = timestamp,
-            branch = state.currentBranch,
-            changedFilesCount = toCommit.size,
-            parentHash = parentHash
-        )
-        val commits = readCommits(projectId).toMutableList()
-        commits.add(0, commit)
-        writeCommits(projectId, commits)
-        writeStagedSet(projectId, emptySet())
-
-        Result.success(loadRepoState(projectId))
+        val commitRes = repoBackend.commit(message, authorName)
+        commitRes.map { loadRepoState(projectId) }
     }
 
     suspend fun getCommitFileDiffs(projectId: String, commit: GitCommit): List<LocalCommitFileDiff> =
         withContext(Dispatchers.IO) {
-            val parentMap = readSnapshotMap(projectId, commit.parentHash)
-            val commitMap = readSnapshotMap(projectId, commit.hash)
-            val allPaths = (parentMap.keys + commitMap.keys).sorted()
-            buildList {
-                for (path in allPaths) {
-                    val oldVal = parentMap[path]
-                    val newVal = commitMap[path]
-                    when {
-                        oldVal == null && newVal != null -> add(LocalCommitFileDiff(path, GitFileStatus.ADDED, "", newVal))
-                        oldVal != null && newVal == null -> add(LocalCommitFileDiff(path, GitFileStatus.DELETED, oldVal, ""))
-                        oldVal != null && newVal != null && oldVal != newVal -> add(LocalCommitFileDiff(path, GitFileStatus.MODIFIED, oldVal, newVal))
-                    }
-                }
-            }
+            backend(projectId).getCommitDiffs(commit.hash)
         }
 
     suspend fun resetToCommit(projectId: String, targetHash: String, hard: Boolean): Result<GitRepoState> =
         withContext(Dispatchers.IO) {
-            val targetMap = readSnapshotMap(projectId, targetHash)
-            if (targetMap.isEmpty() && !File(snapshotDir(projectId, targetHash), "tree.json").exists()) {
-                return@withContext Result.failure(IllegalArgumentException("Commit snapshot not found"))
-            }
-            val headJson = JSONObject(headFile(projectId).readText())
-            val currentBranch = headJson.optString("branch", "main")
-            val branchesJson = JSONObject(branchesFile(projectId).readText())
-            branchesJson.put(currentBranch, targetHash)
-            branchesFile(projectId).writeText(branchesJson.toString())
-
-            if (hard) {
-                applySnapshotToWorkingTree(projectId, targetMap)
-            }
-            writeStagedSet(projectId, emptySet())
-            Result.success(loadRepoState(projectId))
+            val res = backend(projectId).resetToCommit(targetHash, hard)
+            res.map { loadRepoState(projectId) }
         }
 
     suspend fun revertCommit(projectId: String, commit: GitCommit, authorName: String): Result<GitRepoState> =
         withContext(Dispatchers.IO) {
-            val diffs = getCommitFileDiffs(projectId, commit)
-            if (diffs.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Nothing to revert in ${commit.hash}"))
-            }
-            for (d in diffs) {
-                when (d.status) {
-                    GitFileStatus.ADDED -> fileRepo.deleteFileOrFolder(projectId, d.relativePath)
-                    GitFileStatus.MODIFIED, GitFileStatus.DELETED -> fileRepo.writeFile(projectId, d.relativePath, d.oldContent)
+            val repoBackend = backend(projectId)
+            val fullSha = repoBackend.findCommitShaByPrefix(commit.hash)
+                ?: return@withContext Result.failure(IllegalArgumentException("Commit '${commit.hash}' not found"))
+            val parsedCommit = repoBackend.store.parseCommit(fullSha)
+            val parentSha = parsedCommit?.parents?.firstOrNull()
+            val oldTree = repoBackend.store.flattenCommitTree(parentSha)
+            val newTree = repoBackend.store.flattenCommitTree(fullSha)
+            val allPaths = (oldTree.keys + newTree.keys).sorted()
+            var touched = 0
+            val workTree = fileRepo.getProjectDir(projectId)
+            for (path in allPaths) {
+                val oldEntry = oldTree[path]
+                val newEntry = newTree[path]
+                if (oldEntry?.second == newEntry?.second) continue
+                touched++
+                val file = File(workTree, path)
+                when {
+                    oldEntry == null && newEntry != null -> file.delete()
+                    oldEntry != null -> {
+                        val obj = repoBackend.store.readObject(oldEntry.second) ?: continue
+                        file.parentFile?.mkdirs()
+                        file.writeBytes(obj.content)
+                    }
                 }
+            }
+            if (touched == 0) {
+                return@withContext Result.failure(IllegalStateException("Nothing to revert in ${commit.hash}"))
             }
             commit(projectId, "Revert \"${commit.message}\" (${commit.hash})", authorName)
         }
@@ -444,12 +343,7 @@ class GitEngine(
         stashes.add(0, entry)
         writeStashes(projectId, stashes)
 
-        val branchesJson = JSONObject(branchesFile(projectId).readText())
-        val headHash = branchesJson.optString(state.currentBranch, "")
-        if (headHash.isNotEmpty()) {
-            applySnapshotToWorkingTree(projectId, readSnapshotMap(projectId, headHash))
-        }
-        writeStagedSet(projectId, emptySet())
+        backend(projectId).restoreHeadToWorkTree()
         Result.success(loadRepoState(projectId))
     }
 
@@ -475,72 +369,38 @@ class GitEngine(
 
     suspend fun createBranch(projectId: String, branchName: String, switchImmediately: Boolean = true): Result<GitRepoState> =
         withContext(Dispatchers.IO) {
-            val clean = branchName.trim().replace(" ", "-")
-            if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Branch name is required"))
-            val headJson = JSONObject(headFile(projectId).readText())
-            val currentBranch = headJson.optString("branch", "main")
-            val branchesJson = JSONObject(branchesFile(projectId).readText())
-            if (branchesJson.has(clean)) {
-                return@withContext Result.failure(IllegalArgumentException("Branch '$clean' already exists"))
-            }
-            val currentHash = branchesJson.optString(currentBranch, "")
-            branchesJson.put(clean, currentHash)
-            branchesFile(projectId).writeText(branchesJson.toString())
-            if (switchImmediately) {
-                headJson.put("branch", clean)
-                headFile(projectId).writeText(headJson.toString())
-            }
-            Result.success(loadRepoState(projectId))
+            val res = backend(projectId).createBranch(branchName, switchImmediately)
+            res.map { loadRepoState(projectId) }
         }
 
     suspend fun checkoutBranch(projectId: String, targetBranch: String): Result<GitRepoState> = withContext(Dispatchers.IO) {
-        val branchesJson = JSONObject(branchesFile(projectId).readText())
-        if (!branchesJson.has(targetBranch)) {
-            return@withContext Result.failure(IllegalArgumentException("Branch not found"))
-        }
-        val targetHash = branchesJson.optString(targetBranch, "")
-        if (targetHash.isNotEmpty()) {
-            applySnapshotToWorkingTree(projectId, readSnapshotMap(projectId, targetHash))
-        }
-        val headJson = JSONObject(headFile(projectId).readText())
-        headJson.put("branch", targetBranch)
-        headFile(projectId).writeText(headJson.toString())
-        writeStagedSet(projectId, emptySet())
-        Result.success(loadRepoState(projectId))
+        val res = backend(projectId).checkoutBranch(targetBranch)
+        res.map { loadRepoState(projectId) }
     }
 
     suspend fun mergeBranch(projectId: String, sourceBranch: String, authorName: String): Result<GitRepoState> =
         withContext(Dispatchers.IO) {
-            val headJson = JSONObject(headFile(projectId).readText())
-            val currentBranch = headJson.optString("branch", "main")
+            val repoBackend = backend(projectId)
+            val currentBranch = repoBackend.store.readCurrentBranch()
             if (sourceBranch == currentBranch) {
                 return@withContext Result.failure(IllegalArgumentException("Cannot merge a branch into itself"))
             }
-            val branchesJson = JSONObject(branchesFile(projectId).readText())
-            val sourceHash = branchesJson.optString(sourceBranch, "")
-            if (sourceHash.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Source branch has no commits"))
-            }
-            val sourceFiles = readSnapshotMap(projectId, sourceHash)
-            for ((path, content) in sourceFiles) {
-                fileRepo.writeFile(projectId, path, content)
+            val sourceSha = repoBackend.store.resolveRef("refs/heads/$sourceBranch")
+                ?: return@withContext Result.failure(IllegalStateException("Source branch '$sourceBranch' has no commits"))
+            val sourceTree = repoBackend.store.flattenCommitTree(sourceSha)
+            val workTree = fileRepo.getProjectDir(projectId)
+            for ((path, meta) in sourceTree) {
+                val obj = repoBackend.store.readObject(meta.second) ?: continue
+                val out = File(workTree, path)
+                out.parentFile?.mkdirs()
+                out.writeBytes(obj.content)
             }
             commit(projectId, "Merge branch '$sourceBranch' into $currentBranch", authorName)
         }
 
     suspend fun deleteBranch(projectId: String, targetBranch: String): Result<GitRepoState> = withContext(Dispatchers.IO) {
-        val headJson = JSONObject(headFile(projectId).readText())
-        val currentBranch = headJson.optString("branch", "main")
-        if (targetBranch == currentBranch) {
-            return@withContext Result.failure(IllegalArgumentException("Cannot delete the currently checked out branch"))
-        }
-        val branchesJson = JSONObject(branchesFile(projectId).readText())
-        if (!branchesJson.has(targetBranch)) {
-            return@withContext Result.failure(IllegalArgumentException("Branch '$targetBranch' not found"))
-        }
-        branchesJson.remove(targetBranch)
-        branchesFile(projectId).writeText(branchesJson.toString())
-        Result.success(loadRepoState(projectId))
+        val res = backend(projectId).deleteBranch(targetBranch)
+        res.map { loadRepoState(projectId) }
     }
 
     suspend fun checkoutRemoteBranch(
@@ -551,19 +411,18 @@ class GitEngine(
     ): Result<GitRepoState> = withContext(Dispatchers.IO) {
         val clean = remoteBranch.trim()
         if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Branch name is required"))
-        if (!headFile(projectId).exists()) initRepo(projectId)
-        val branchesJson = JSONObject(branchesFile(projectId).readText())
-        val headJson = JSONObject(headFile(projectId).readText())
-        if (!branchesJson.has(clean)) {
-            val currentBranch = headJson.optString("branch", "main")
-            val currentHash = branchesJson.optString(currentBranch, "")
-            branchesJson.put(clean, currentHash)
-            branchesFile(projectId).writeText(branchesJson.toString())
+        val repoBackend = backend(projectId)
+        if (!repoBackend.isInitialized()) initRepo(projectId)
+        if (repoBackend.store.resolveRef("refs/heads/$clean") != null) {
+            repoBackend.checkoutBranch(clean)
+        } else {
+            repoBackend.createBranch(clean, switchImmediately = true)
         }
+        val headJson = readMetaJson(projectId)
         headJson.put("branch", clean)
         headJson.put("lastSyncedRemoteSha", "")
-        headFile(projectId).writeText(headJson.toString())
-        writeStagedSet(projectId, emptySet())
+        headJson.put("lastPushedCommitHash", "")
+        writeMetaJson(projectId, headJson)
         pullFromRemote(projectId, token, authorName, fastForwardOnly = false)
     }
 
@@ -702,16 +561,17 @@ class GitEngine(
             )
 
             initRepo(project.id, repoUrl.trim())
-            branchesFile(project.id).writeText(JSONObject().apply { put(resolvedBranch, "") }.toString())
-            headFile(project.id).writeText(
+            File(gitRootDir(project.id), "HEAD").writeText("ref: refs/heads/$resolvedBranch\n")
+            writeMetaJson(
+                project.id,
                 JSONObject().apply {
                     put("branch", resolvedBranch)
                     put("remoteUrl", repoUrl.trim())
                     put("lastSyncedRemoteSha", remoteHeadSha)
                     put("lastPushedCommitHash", "")
-                }.toString()
+                }
             )
-            // Initial text-file commit snapshot (ignore if repo contains only binary files)
+            // Initial real Git commit (tracks both text and binary files)
             runCatching { commit(project.id, "Clone $owner/$repo ($resolvedBranch)", authorName) }
             saveLastSyncedState(project.id, remoteHeadSha, currentHeadCommitHash(project.id))
 
@@ -862,9 +722,10 @@ class GitEngine(
             val (owner, repo) = parsed
             val branch = state.currentBranch
 
+            val repoBackend = backend(projectId)
             val allWorkingPaths = fileRepo.listAllRelativeFiles(projectId)
                 .filter { isTextTrackedFile(projectId, it) }
-            val workingMap = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
+            val workingSet = allWorkingPaths.toSet()
 
             val lastPushedHash = readLastPushedCommitHash(projectId)
             val canUseIncremental = !force && lastPushedHash.isNotBlank() && state.lastSyncedRemoteSha.isNotBlank()
@@ -873,28 +734,32 @@ class GitEngine(
             val useBaseTree: Boolean
 
             if (canUseIncremental) {
-                val baseSnapshot = readSnapshotMap(projectId, lastPushedHash)
-                if (baseSnapshot.isNotEmpty()) {
+                val baseTree = repoBackend.store.flattenCommitTree(repoBackend.findCommitShaByPrefix(lastPushedHash))
+                if (baseTree.isNotEmpty()) {
                     val changed = linkedMapOf<String, String>()
-                    for ((path, content) in workingMap) {
-                        if (baseSnapshot[path] != content) {
-                            changed[path] = content
+                    for (path in allWorkingPaths) {
+                        val diskFile = fileRepo.resolveProjectFile(projectId, path) ?: continue
+                        val baseEntry = baseTree[path]
+                        val diskSha = runCatching { repoBackend.store.computeFileBlobSha(diskFile) }.getOrNull()
+                        if (baseEntry == null || diskSha == null || !diskSha.equals(baseEntry.second, ignoreCase = true)) {
+                            changed[path] = fileRepo.readFile(projectId, path)
                         }
                     }
-                    val removed = baseSnapshot.keys.filter { it !in workingMap }.toSet()
+                    val removed = baseTree.keys.filter { it !in workingSet && !isLikelyBinary(it) }.toSet()
                     if (changed.isEmpty() && removed.isEmpty() && state.aheadCount == 0 && state.changes.isEmpty()) {
                         return@withContext Result.failure(IllegalStateException("Nothing to push — branch '$branch' is already up to date."))
                     }
-                    filesToUpload = if (changed.isNotEmpty() || removed.isNotEmpty()) changed else workingMap
+                    filesToUpload = if (changed.isNotEmpty() || removed.isNotEmpty()) changed
+                    else allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
                     deletedPaths = removed
                     useBaseTree = changed.isNotEmpty() || removed.isNotEmpty()
                 } else {
-                    filesToUpload = workingMap
+                    filesToUpload = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
                     deletedPaths = emptySet()
                     useBaseTree = false
                 }
             } else {
-                filesToUpload = workingMap
+                filesToUpload = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
                 deletedPaths = emptySet()
                 useBaseTree = false
             }
@@ -1121,31 +986,6 @@ class GitEngine(
         return file.isFile && file.length() <= MAX_TRACKED_TEXT_BYTES
     }
 
-    private suspend fun computeChanges(
-        projectId: String,
-        headCommitHash: String,
-        stagedPaths: Set<String>
-    ): List<GitFileChange> {
-        val headSnapshot = readSnapshotMap(projectId, headCommitHash)
-        val workingFiles = fileRepo.listAllRelativeFiles(projectId)
-            .filter { isTextTrackedFile(projectId, it) }
-        val workingMap = workingFiles.associateWith { fileRepo.readFile(projectId, it) }
-
-        val allPaths = (headSnapshot.keys + workingMap.keys).sorted()
-        val changes = mutableListOf<GitFileChange>()
-
-        for (path in allPaths) {
-            val oldText = headSnapshot[path]
-            val newText = workingMap[path]
-            when {
-                oldText == null && newText != null -> changes.add(GitFileChange(path, GitFileStatus.ADDED, path in stagedPaths, "", newText))
-                oldText != null && newText == null -> changes.add(GitFileChange(path, GitFileStatus.DELETED, path in stagedPaths, oldText, ""))
-                oldText != null && newText != null && oldText != newText -> changes.add(GitFileChange(path, GitFileStatus.MODIFIED, path in stagedPaths, oldText, newText))
-            }
-        }
-        return changes
-    }
-
     private suspend fun applySnapshotToWorkingTree(projectId: String, targetFiles: Map<String, String>) {
         val currentFiles = fileRepo.listAllRelativeFiles(projectId)
             .filter { isTextTrackedFile(projectId, it) }
@@ -1155,63 +995,6 @@ class GitEngine(
         for ((path, content) in targetFiles) {
             fileRepo.writeFile(projectId, path, content)
         }
-    }
-
-    private fun readSnapshotMap(projectId: String, hash: String): Map<String, String> {
-        if (hash.isBlank()) return emptyMap()
-        val snapFile = File(snapshotDir(projectId, hash), "tree.json")
-        if (!snapFile.exists()) return emptyMap()
-        val json = JSONObject(snapFile.readText())
-        val map = linkedMapOf<String, String>()
-        json.keys().forEach { key -> map[key] = json.optString(key, "") }
-        return map
-    }
-
-    private fun writeSnapshotMap(projectId: String, hash: String, files: Map<String, String>) {
-        val dir = snapshotDir(projectId, hash).apply { mkdirs() }
-        val json = JSONObject()
-        files.forEach { (k, v) -> json.put(k, v) }
-        File(dir, "tree.json").writeText(json.toString())
-    }
-
-    private fun readCommits(projectId: String): List<GitCommit> {
-        val f = commitsFile(projectId)
-        if (!f.exists()) return emptyList()
-        val arr = runCatching { JSONArray(f.readText()) }.getOrDefault(JSONArray())
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                add(
-                    GitCommit(
-                        hash = obj.getString("hash"),
-                        message = obj.getString("message"),
-                        author = obj.optString("author", "Developer"),
-                        timestamp = obj.optLong("timestamp", 0L),
-                        branch = obj.optString("branch", "main"),
-                        changedFilesCount = obj.optInt("changedFilesCount", 0),
-                        parentHash = obj.optString("parentHash", "")
-                    )
-                )
-            }
-        }
-    }
-
-    private fun writeCommits(projectId: String, commits: List<GitCommit>) {
-        val arr = JSONArray()
-        commits.forEach { c ->
-            arr.put(
-                JSONObject().apply {
-                    put("hash", c.hash)
-                    put("message", c.message)
-                    put("author", c.author)
-                    put("timestamp", c.timestamp)
-                    put("branch", c.branch)
-                    put("changedFilesCount", c.changedFilesCount)
-                    put("parentHash", c.parentHash)
-                }
-            )
-        }
-        commitsFile(projectId).writeText(arr.toString())
     }
 
     private fun readStashes(projectId: String): List<GitStashEntry> {
@@ -1248,26 +1031,6 @@ class GitEngine(
             )
         }
         stashesFile(projectId).writeText(arr.toString())
-    }
-
-    private fun readStagedSet(projectId: String): Set<String> {
-        val f = stagedFile(projectId)
-        if (!f.exists()) return emptySet()
-        val arr = runCatching { JSONArray(f.readText()) }.getOrDefault(JSONArray())
-        return buildSet {
-            for (i in 0 until arr.length()) add(arr.getString(i))
-        }
-    }
-
-    private fun writeStagedSet(projectId: String, staged: Set<String>) {
-        val arr = JSONArray()
-        staged.forEach { arr.put(it) }
-        stagedFile(projectId).writeText(arr.toString())
-    }
-
-    private fun sha1Short(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-1").digest(input.toByteArray())
-        return digest.joinToString("") { "%02x".format(it) }.take(7)
     }
 
     companion object {
