@@ -924,7 +924,6 @@ private fun PreviewWebViewHost(
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
-                settings.databaseEnabled = true
                 settings.allowContentAccess = true
                 settings.allowFileAccess = false
                 settings.cacheMode = WebSettings.LOAD_NO_CACHE

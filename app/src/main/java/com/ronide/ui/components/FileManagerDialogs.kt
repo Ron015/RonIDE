@@ -16,8 +16,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
@@ -222,7 +222,7 @@ fun CompareFilePickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = palette.accent) },
+        icon = { Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = palette.accent) },
         title = {
             Column {
                 Text("Compare File", fontWeight = FontWeight.Bold)

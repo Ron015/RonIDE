@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.AccountTree
@@ -41,7 +42,6 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -920,7 +920,7 @@ private fun FilesExplorerPanel(
                         }
                         SelectionActionChip(
                             label = "Compare",
-                            icon = Icons.Rounded.CompareArrows,
+                            icon = Icons.AutoMirrored.Rounded.CompareArrows,
                             enabled = selectedFilePaths.size == 2,
                             tint = palette.runGreen,
                             tag = "explorer_bulk_compare"
@@ -994,7 +994,7 @@ private fun FilesExplorerPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = palette.runGreen, modifier = Modifier.size(14.dp))
+                    Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = palette.runGreen, modifier = Modifier.size(14.dp))
                     Text(
                         text = "Compare: ${base.substringAfterLast('/')}",
                         style = MaterialTheme.typography.labelSmall,
@@ -1300,7 +1300,7 @@ private fun FilesExplorerPanel(
                             if (pendingBase != null && pendingBase != node.relativePath) {
                                 FileActionRow(
                                     label = "Compare with ${pendingBase.substringAfterLast('/')}",
-                                    icon = Icons.Rounded.CompareArrows,
+                                    icon = Icons.AutoMirrored.Rounded.CompareArrows,
                                     color = palette.runGreen
                                 ) {
                                     actionMenuNode = null
@@ -1308,7 +1308,7 @@ private fun FilesExplorerPanel(
                                     onCompareFiles(pendingBase, node.relativePath)
                                 }
                             }
-                            FileActionRow(label = "Select for Compare", icon = Icons.Rounded.CompareArrows, color = palette.accent) {
+                            FileActionRow(label = "Select for Compare", icon = Icons.AutoMirrored.Rounded.CompareArrows, color = palette.accent) {
                                 actionMenuNode = null
                                 compareBaseFilePath = node.relativePath
                             }

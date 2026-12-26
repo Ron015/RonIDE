@@ -124,7 +124,11 @@ class NativeCodeEditText(context: Context) : EditText(context) {
     private val zoomPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFF8FAFC.toInt()
         textAlign = Paint.Align.CENTER
-        textSize = 12f * resources.displayMetrics.scaledDensity
+        textSize = android.util.TypedValue.applyDimension(
+            android.util.TypedValue.COMPLEX_UNIT_SP,
+            12f,
+            resources.displayMetrics
+        )
         isFakeBoldText = true
     }
     private val squigglePath = Path()

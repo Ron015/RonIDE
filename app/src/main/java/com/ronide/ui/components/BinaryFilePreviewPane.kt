@@ -33,13 +33,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.FontDownload
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -766,7 +766,7 @@ private fun binaryIconFor(type: BinaryFileType): ImageVector = when (type) {
     BinaryFileType.ARCHIVE -> Icons.Rounded.FolderZip
     BinaryFileType.PDF -> Icons.Rounded.PictureAsPdf
     BinaryFileType.FONT -> Icons.Rounded.FontDownload
-    else -> Icons.Rounded.InsertDriveFile
+    else -> Icons.AutoMirrored.Rounded.InsertDriveFile
 }
 
 private fun binaryTintFor(type: BinaryFileType, accent: Color, green: Color): Color = when (type) {
@@ -809,7 +809,7 @@ private fun readApkMetadata(context: Context, file: File): ApkMetadata? {
 
         ApkMetadata(
             appLabel = label,
-            packageName = pkgInfo.packageName ?: "unknown",
+            packageName = pkgInfo.packageName,
             versionName = pkgInfo.versionName ?: "?",
             versionCode = versionCode,
             minSdk = minSdk,
