@@ -180,6 +180,10 @@ fun SpckIdeApp(
         viewModel.autoSaveIfEnabled()
     }
 
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.onAppResumed()
+    }
+
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { viewModel.importSingleFile(it) } }
@@ -864,6 +868,10 @@ private fun EditorSection(
         onCloseFindReplace = onCloseFind,
         onOpenDrawer = onOpenDrawer,
         onNewFile = onNewFile,
+        onExtractZip = { zipRelPath ->
+            val parent = zipRelPath.substringBeforeLast('/', "")
+            viewModel.unzipProjectArchive(zipRelPath, parent)
+        },
         modifier = modifier
     )
 }
@@ -1127,6 +1135,7 @@ private fun ActiveOverlayScreen(
                     consoleLogs = state.consoleLogs,
                     defaultViewport = state.settings.defaultPreviewViewport,
                     erudaEnabledByDefault = state.settings.previewErudaByDefault,
+                    previewServerPort = state.settings.previewServerPort,
                     onAppendLog = viewModel::appendConsoleLog,
                     onClearLogs = viewModel::clearConsoleLogs,
                     onBack = viewModel::closeOverlay

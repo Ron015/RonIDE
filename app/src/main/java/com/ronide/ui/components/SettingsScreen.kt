@@ -445,6 +445,33 @@ fun SettingsScreen(
                     checked = settings.previewErudaByDefault
                 ) { v -> onUpdateSettings { it.copy(previewErudaByDefault = v) } }
                 Spacer(Modifier.height(6.dp))
+                SettingToggleRow(
+                    title = "Open HTML Preview in System Browser (localhost)",
+                    subtitle = "Start local server on http://127.0.0.1:${settings.previewServerPort} and open HTML files in your default browser",
+                    checked = settings.openHtmlPreviewInBrowser
+                ) { v -> onUpdateSettings { it.copy(openHtmlPreviewInBrowser = v) } }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Localhost Preview Port",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(8080, 3000, 5173, 5500, 9000).forEach { port ->
+                        QuickStorageChip(
+                            label = ":$port",
+                            active = settings.previewServerPort == port,
+                            onClick = { onUpdateSettings { it.copy(previewServerPort = port) } }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 Text("Default Preview Device", style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary)
                 Spacer(Modifier.height(6.dp))
                 Row(

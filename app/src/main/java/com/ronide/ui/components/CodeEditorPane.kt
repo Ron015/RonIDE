@@ -335,6 +335,7 @@ fun CodeEditorPane(
     onCloseFindReplace: () -> Unit,
     onOpenDrawer: () -> Unit,
     onNewFile: () -> Unit,
+    onExtractZip: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalSyntaxPalette.current
@@ -343,6 +344,15 @@ fun CodeEditorPane(
         EmptyWorkspaceHero(
             onOpenFiles = onOpenDrawer,
             onNewFile = onNewFile,
+            modifier = modifier
+        )
+        return
+    }
+
+    if (activeTab.isBinary) {
+        BinaryFilePreviewPane(
+            tab = activeTab,
+            onExtractZip = onExtractZip,
             modifier = modifier
         )
         return

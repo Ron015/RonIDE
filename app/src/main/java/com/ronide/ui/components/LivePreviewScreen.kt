@@ -1,6 +1,8 @@
 package com.ronide.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -9,6 +11,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -39,6 +42,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
@@ -155,6 +159,7 @@ fun LivePreviewScreen(
     consoleLogs: List<ConsoleEntry>,
     defaultViewport: ViewportMode = ViewportMode.FULL,
     erudaEnabledByDefault: Boolean = true,
+    previewServerPort: Int = 8080,
     onAppendLog: (ConsoleLevel, String) -> Unit,
     onClearLogs: () -> Unit,
     onBack: () -> Unit
@@ -163,6 +168,7 @@ fun LivePreviewScreen(
         onBack()
     }
     val palette = LocalSyntaxPalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val density = LocalDensity.current.density
 
     var viewportMode by remember(defaultViewport) { mutableStateOf(defaultViewport) }
@@ -281,6 +287,32 @@ fun LivePreviewScreen(
                                 }
                             }
 
+                            IconButton(
+                                onClick = {
+                                    runCatching {
+                                        val url = com.ronide.preview.LocalPreviewServer.startAndBuildUrl(
+                                            rootDir = projectDir,
+                                            entryRelativePath = entryRelativePath,
+                                            preferredPort = previewServerPort
+                                        )
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                        Toast.makeText(context, "Serving at $url", Toast.LENGTH_SHORT).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, "Browser launch failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp).testTag("preview_open_browser_btn")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "Open in System Browser (localhost)",
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                             IconButton(
                                 onClick = { showConsole = !showConsole },
                                 modifier = Modifier.size(36.dp).testTag("preview_console_btn")

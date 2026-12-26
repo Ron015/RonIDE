@@ -342,5 +342,61 @@ class X11TransportAndRegistryTest {
         assertTrue(diff.any { it.type == com.ronide.data.model.DiffLineType.ADDED && it.content == "newLine" })
         assertTrue(diff.any { it.type == com.ronide.data.model.DiffLineType.ADDED && it.content == "line4" })
     }
-}
 
+    @Test
+    fun officialGitAndRonideHistoryDirectoryNamesAreUsed() {
+        assertEquals(".git", com.ronide.data.repository.ProjectFileRepository.GIT_DIR)
+        assertEquals(".ronide_history", com.ronide.data.repository.ProjectFileRepository.HISTORY_DIR)
+        assertEquals(".spck_git", com.ronide.data.repository.ProjectFileRepository.LEGACY_GIT_DIR)
+        assertEquals(".spck_history", com.ronide.data.repository.ProjectFileRepository.LEGACY_HISTORY_DIR)
+    }
+
+    @Test
+    fun binaryFileTypeClassificationHandlesMediaApkAndCode() {
+        assertEquals(com.ronide.data.model.BinaryFileType.APK, com.ronide.data.model.BinaryFileType.fromFileName("app-release.apk"))
+        assertEquals(com.ronide.data.model.BinaryFileType.IMAGE, com.ronide.data.model.BinaryFileType.fromFileName("banner.PNG"))
+        assertEquals(com.ronide.data.model.BinaryFileType.VIDEO, com.ronide.data.model.BinaryFileType.fromFileName("demo.mp4"))
+        assertEquals(com.ronide.data.model.BinaryFileType.AUDIO, com.ronide.data.model.BinaryFileType.fromFileName("theme.mp3"))
+        assertEquals(com.ronide.data.model.BinaryFileType.ARCHIVE, com.ronide.data.model.BinaryFileType.fromFileName("bundle.zip"))
+        assertEquals(com.ronide.data.model.BinaryFileType.PDF, com.ronide.data.model.BinaryFileType.fromFileName("guide.pdf"))
+        assertEquals(com.ronide.data.model.BinaryFileType.FONT, com.ronide.data.model.BinaryFileType.fromFileName("JetBrainsMono.ttf"))
+        assertEquals(com.ronide.data.model.BinaryFileType.OTHER, com.ronide.data.model.BinaryFileType.fromFileName("libnative.so"))
+        assertEquals(com.ronide.data.model.BinaryFileType.NONE, com.ronide.data.model.BinaryFileType.fromFileName("MainActivity.kt"))
+        assertEquals(com.ronide.data.model.BinaryFileType.NONE, com.ronide.data.model.BinaryFileType.fromFileName("index.html"))
+    }
+
+    @Test
+    fun localPreviewServerServesHtmlOnLoopbackAndBlocksTraversal() {
+        val tempRoot = File.createTempFile("preview_srv_", "_dir").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            File(tempRoot, "index.html").writeText("<h1>RonIDE Localhost</h1>")
+            File(tempRoot, "style.css").writeText("body{color:#fff}")
+
+            val url = com.ronide.preview.LocalPreviewServer.startAndBuildUrl(
+                rootDir = tempRoot,
+                entryRelativePath = "index.html",
+                preferredPort = 0
+            )
+            assertTrue(url.startsWith("http://127.0.0.1:"))
+            assertTrue(url.endsWith("/index.html"))
+
+            val htmlConn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            htmlConn.connectTimeout = 3000
+            htmlConn.readTimeout = 3000
+            assertEquals(200, htmlConn.responseCode)
+            assertTrue(htmlConn.contentType.orEmpty().contains("text/html"))
+            val body = htmlConn.inputStream.bufferedReader().readText()
+            assertEquals("<h1>RonIDE Localhost</h1>", body)
+            htmlConn.disconnect()
+
+            val traversal = com.ronide.preview.LocalPreviewServer.resolveSafeFile(tempRoot.canonicalFile, "../../etc/passwd")
+            assertEquals(null, traversal)
+        } finally {
+            com.ronide.preview.LocalPreviewServer.stop()
+            tempRoot.deleteRecursively()
+        }
+    }
+}

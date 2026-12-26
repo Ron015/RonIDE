@@ -219,6 +219,45 @@ data class OpenTabHeader(
     val isDirty: Boolean
 )
 
+enum class BinaryFileType(val label: String) {
+    NONE("Text"),
+    IMAGE("Image"),
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    APK("Android Package (APK)"),
+    ARCHIVE("Archive"),
+    PDF("PDF Document"),
+    FONT("Font File"),
+    OTHER("Binary File");
+
+    companion object {
+        private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "avif")
+        private val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "3gp", "avi", "m4v")
+        private val AUDIO_EXTS = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac", "opus")
+        private val ARCHIVE_EXTS = setOf("zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "aab", "war")
+        private val FONT_EXTS = setOf("ttf", "otf", "woff", "woff2", "eot")
+        private val OTHER_BINARY_EXTS = setOf(
+            "so", "dll", "exe", "bin", "class", "dex", "o", "a",
+            "db", "sqlite", "sqlite3", "keystore", "jks", "p12", "wasm", "doc", "docx", "xls", "xlsx", "ppt", "pptx"
+        )
+
+        fun fromFileName(fileName: String): BinaryFileType {
+            val ext = fileName.substringAfterLast('.', "").lowercase()
+            return when {
+                ext == "apk" -> APK
+                ext == "pdf" -> PDF
+                ext in IMAGE_EXTS -> IMAGE
+                ext in VIDEO_EXTS -> VIDEO
+                ext in AUDIO_EXTS -> AUDIO
+                ext in ARCHIVE_EXTS -> ARCHIVE
+                ext in FONT_EXTS -> FONT
+                ext in OTHER_BINARY_EXTS -> OTHER
+                else -> NONE
+            }
+        }
+    }
+}
+
 @Immutable
 data class OpenTab(
     val relativePath: String,
@@ -227,9 +266,13 @@ data class OpenTab(
     val content: TextFieldValue,
     val savedContent: String,
     val undoStack: List<TextFieldValue> = emptyList(),
-    val redoStack: List<TextFieldValue> = emptyList()
+    val redoStack: List<TextFieldValue> = emptyList(),
+    val absolutePath: String = "",
+    val binaryType: BinaryFileType = BinaryFileType.NONE,
+    val fileSizeBytes: Long = 0L
 ) {
-    val isDirty: Boolean get() = content.text != savedContent
+    val isBinary: Boolean get() = binaryType != BinaryFileType.NONE
+    val isDirty: Boolean get() = !isBinary && content.text != savedContent
 
     fun toHeader(): OpenTabHeader = OpenTabHeader(
         relativePath = relativePath,
@@ -537,10 +580,14 @@ data class GitRepoState(
     val branches: List<String> = listOf("main"),
     val remoteUrl: String = "",
     val lastSyncedRemoteSha: String = "",
+    val aheadCount: Int = 0,
+    val hasUnpushedCommits: Boolean = false,
     val changes: List<GitFileChange> = emptyList(),
     val commits: List<GitCommit> = emptyList(),
     val stashes: List<GitStashEntry> = emptyList(),
     val isSyncing: Boolean = false,
+    val syncProgress: Float? = null,
+    val syncStatusText: String = "",
     val lastSyncMessage: String? = null
 )
 
@@ -567,6 +614,8 @@ data class EditorSettings(
     val tabletSplitMode: Boolean = false,
     val defaultProjectsDir: String = "",
     val previewErudaByDefault: Boolean = true,
+    val openHtmlPreviewInBrowser: Boolean = false,
+    val previewServerPort: Int = 8080,
     val defaultPreviewViewport: ViewportMode = ViewportMode.FULL,
     val terminalFontSizeSp: Int = 13,
     val gitAuthorName: String = "Developer",

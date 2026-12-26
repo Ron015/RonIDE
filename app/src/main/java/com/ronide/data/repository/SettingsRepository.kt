@@ -57,6 +57,8 @@ class SettingsRepository(private val context: Context) {
         val TABLET_SPLIT = booleanPreferencesKey("tablet_split")
         val DEFAULT_PROJECTS_DIR = stringPreferencesKey("default_projects_dir")
         val PREVIEW_ERUDA_DEFAULT = booleanPreferencesKey("preview_eruda_default")
+        val OPEN_HTML_PREVIEW_IN_BROWSER = booleanPreferencesKey("open_html_preview_in_browser")
+        val PREVIEW_SERVER_PORT = intPreferencesKey("preview_server_port")
         val DEFAULT_PREVIEW_VIEWPORT = stringPreferencesKey("default_preview_viewport")
         val TERMINAL_FONT_SIZE = intPreferencesKey("terminal_font_size")
         val GIT_NAME = stringPreferencesKey("git_name")
@@ -94,6 +96,8 @@ class SettingsRepository(private val context: Context) {
         tabletSplitMode = prefs[Keys.TABLET_SPLIT] ?: false,
         defaultProjectsDir = prefs[Keys.DEFAULT_PROJECTS_DIR] ?: "",
         previewErudaByDefault = prefs[Keys.PREVIEW_ERUDA_DEFAULT] ?: true,
+        openHtmlPreviewInBrowser = prefs[Keys.OPEN_HTML_PREVIEW_IN_BROWSER] ?: false,
+        previewServerPort = (prefs[Keys.PREVIEW_SERVER_PORT] ?: 8080).coerceIn(1024, 65535),
         defaultPreviewViewport = prefs[Keys.DEFAULT_PREVIEW_VIEWPORT]
             ?.let { runCatching { ViewportMode.valueOf(it) }.getOrNull() }
             ?: ViewportMode.FULL,
@@ -216,6 +220,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TABLET_SPLIT] = updated.tabletSplitMode
             prefs[Keys.DEFAULT_PROJECTS_DIR] = updated.defaultProjectsDir
             prefs[Keys.PREVIEW_ERUDA_DEFAULT] = updated.previewErudaByDefault
+            prefs[Keys.OPEN_HTML_PREVIEW_IN_BROWSER] = updated.openHtmlPreviewInBrowser
+            prefs[Keys.PREVIEW_SERVER_PORT] = updated.previewServerPort.coerceIn(1024, 65535)
             prefs[Keys.DEFAULT_PREVIEW_VIEWPORT] = updated.defaultPreviewViewport.name
             prefs[Keys.TERMINAL_FONT_SIZE] = updated.terminalFontSizeSp.coerceIn(9, 24)
             prefs[Keys.GIT_NAME] = updated.gitAuthorName

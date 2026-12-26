@@ -79,16 +79,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private enum class PackageSectionTab(val label: String) {
-    INSTALLED("Installed"),
     LANGUAGES("Languages"),
     EXTENSIONS("Extensions"),
-    LIBS("Libs")
+    LIBS("Libs"),
+    INSTALLED("Installed")
 }
 
 /**
  * Live Termux APT Package Manager panel inside the RonIDE workspace drawer.
  * Automatically fetches official Termux repository packages (`Packages.gz`) and organizes them into
- * four sections: Installed, Languages, Extensions, and Libs, with direct `pkg` / `apt` install & remove actions.
+ * four sections: Languages, Extensions, Libs, and Installed, with direct `pkg` / `apt` install & remove actions.
  */
 @Composable
 fun ExtensionsPanel(

@@ -67,9 +67,13 @@ class ProjectFileRepository(private val context: Context) {
     companion object {
         const val PREFERRED_STORAGE_PATH = "/storage/BA73-022B"
         const val META_FILE = ".spck_project.json"
-        const val GIT_DIR = ".spck_git"
-        const val HISTORY_DIR = ".spck_history"
-        private val IGNORED_NAMES = setOf(META_FILE, GIT_DIR, HISTORY_DIR, ".git", "__MACOSX")
+        const val GIT_DIR = ".git"
+        const val HISTORY_DIR = ".ronide_history"
+        const val LEGACY_GIT_DIR = ".spck_git"
+        const val LEGACY_HISTORY_DIR = ".spck_history"
+        private val IGNORED_NAMES = setOf(
+            META_FILE, GIT_DIR, HISTORY_DIR, LEGACY_GIT_DIR, LEGACY_HISTORY_DIR, "__MACOSX"
+        )
         private val SYSTEM_STORAGE_SKIP_DIRS = setOf(
             "Android", "LOST.DIR", ".android_secure", "DCIM", "Pictures",
             "Movies", "Music", "Alarms", "Notifications", "Ringtones",

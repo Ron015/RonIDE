@@ -12,9 +12,20 @@ import java.util.UUID
 class LocalHistoryStore(private val fileRepo: ProjectFileRepository) {
 
     private fun timelineFile(projectId: String): File {
-        val dir = File(fileRepo.getProjectDir(projectId), ProjectFileRepository.HISTORY_DIR)
+        val projectDir = fileRepo.getProjectDir(projectId)
+        val dir = File(projectDir, ProjectFileRepository.HISTORY_DIR)
+        val target = File(dir, "timeline.json")
+        val legacyDir = File(projectDir, ProjectFileRepository.LEGACY_HISTORY_DIR)
+        val legacyFile = File(legacyDir, "timeline.json")
+        if (!target.exists() && legacyFile.exists()) {
+            runCatching {
+                dir.mkdirs()
+                legacyFile.copyTo(target, overwrite = false)
+                legacyDir.deleteRecursively()
+            }
+        }
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "timeline.json")
+        return target
     }
 
     suspend fun recordSnapshot(

@@ -97,6 +97,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.res.painterResource
+import com.ronide.R
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -331,6 +334,7 @@ fun DrawerWorkspace(
             ) {
                 RailButton(
                     icon = Icons.Rounded.Hub,
+                    painter = painterResource(R.drawable.ic_github),
                     label = "GitHub Studio",
                     selected = false,
                     tag = "rail_github_hub",
@@ -582,6 +586,7 @@ private fun RailButton(
     selected: Boolean,
     tag: String,
     badgeCount: Int = 0,
+    painter: Painter? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalSyntaxPalette.current
@@ -594,12 +599,21 @@ private fun RailButton(
             .testTag(tag),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) palette.accent else palette.gutterText,
-            modifier = Modifier.size(22.dp)
-        )
+        if (painter != null) {
+            Icon(
+                painter = painter,
+                contentDescription = label,
+                tint = if (selected) palette.accent else palette.textPrimary,
+                modifier = Modifier.size(21.dp)
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) palette.accent else palette.gutterText,
+                modifier = Modifier.size(22.dp)
+            )
+        }
         if (badgeCount > 0) {
             val badgeText = if (badgeCount > 999) "999+" else badgeCount.toString()
             Box(

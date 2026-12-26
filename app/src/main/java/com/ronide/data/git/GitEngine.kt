@@ -76,8 +76,11 @@ class GitEngine(
             .build()
     }
 
-    private fun gitDir(projectId: String): File =
+    private fun gitRootDir(projectId: String): File =
         File(fileRepo.getProjectDir(projectId), ProjectFileRepository.GIT_DIR)
+
+    private fun gitDir(projectId: String): File =
+        File(gitRootDir(projectId), "ronide")
 
     private fun headFile(projectId: String): File = File(gitDir(projectId), "HEAD.json")
     private fun commitsFile(projectId: String): File = File(gitDir(projectId), "commits.json")
@@ -90,19 +93,118 @@ class GitEngine(
     private fun snapshotDir(projectId: String, commitHash: String): File =
         File(File(gitDir(projectId), "snapshots"), commitHash)
 
+    private fun migrateLegacyGitIfNeeded(projectId: String) {
+        val projectDir = fileRepo.getProjectDir(projectId)
+        val ronideDir = gitDir(projectId)
+        val targetHead = headFile(projectId)
+
+        // 1. Migrate legacy .spck_git -> .git/ronide
+        val legacyDir = File(projectDir, ProjectFileRepository.LEGACY_GIT_DIR)
+        if (!targetHead.exists() && legacyDir.exists() && legacyDir.isDirectory) {
+            runCatching {
+                ronideDir.mkdirs()
+                legacyDir.copyRecursively(ronideDir, overwrite = false)
+                legacyDir.deleteRecursively()
+            }
+        }
+
+        // 2. If official .git exists from an external Git client without RonIDE metadata, seed it from .git/HEAD & .git/config
+        val gRoot = gitRootDir(projectId)
+        if (!targetHead.exists() && gRoot.exists() && gRoot.isDirectory) {
+            val stdHead = File(gRoot, "HEAD")
+            val stdConfig = File(gRoot, "config")
+            if (stdHead.exists() || stdConfig.exists()) {
+                runCatching {
+                    val branch = if (stdHead.exists()) {
+                        val raw = stdHead.readText().trim()
+                        if (raw.startsWith("ref: refs/heads/")) raw.removePrefix("ref: refs/heads/").trim()
+                        else "main"
+                    } else "main"
+                    val remoteUrl = parseOriginUrlFromGitConfig(stdConfig)
+                    ronideDir.mkdirs()
+                    File(ronideDir, "snapshots").mkdirs()
+                    targetHead.writeText(
+                        JSONObject().apply {
+                            put("branch", branch.ifBlank { "main" })
+                            put("remoteUrl", remoteUrl)
+                            put("lastSyncedRemoteSha", "")
+                            put("lastPushedCommitHash", "")
+                        }.toString()
+                    )
+                    if (!branchesFile(projectId).exists()) {
+                        branchesFile(projectId).writeText(JSONObject().apply { put(branch.ifBlank { "main" }, "") }.toString())
+                    }
+                    if (!commitsFile(projectId).exists()) commitsFile(projectId).writeText("[]")
+                    if (!stagedFile(projectId).exists()) stagedFile(projectId).writeText("[]")
+                    if (!stashesFile(projectId).exists()) stashesFile(projectId).writeText("[]")
+                }
+            }
+        }
+    }
+
+    private fun parseOriginUrlFromGitConfig(configFile: File): String {
+        if (!configFile.exists()) return ""
+        return runCatching {
+            var inOrigin = false
+            for (rawLine in configFile.readLines()) {
+                val line = rawLine.trim()
+                if (line.startsWith("[")) {
+                    inOrigin = line.equals("[remote \"origin\"]", ignoreCase = true)
+                    continue
+                }
+                if (inOrigin && line.startsWith("url", ignoreCase = true) && line.contains("=")) {
+                    return@runCatching line.substringAfter("=").trim()
+                }
+            }
+            ""
+        }.getOrDefault("")
+    }
+
+    private fun computeAheadCount(
+        headCommitHash: String,
+        lastPushedCommitHash: String,
+        commits: List<GitCommit>,
+        currentBranch: String
+    ): Int {
+        if (headCommitHash.isBlank()) return 0
+        if (headCommitHash == lastPushedCommitHash) return 0
+        val byHash = commits.associateBy { it.hash }
+        var count = 0
+        var cursor = headCommitHash
+        val visited = HashSet<String>()
+        while (cursor.isNotBlank() && cursor != lastPushedCommitHash && visited.add(cursor)) {
+            count++
+            val c = byHash[cursor] ?: break
+            cursor = c.parentHash
+        }
+        if (count == 0 && commits.any { it.branch == currentBranch }) return 1
+        return count
+    }
+
     suspend fun loadRepoState(projectId: String): GitRepoState = withContext(Dispatchers.IO) {
+        migrateLegacyGitIfNeeded(projectId)
         val gDir = gitDir(projectId)
         if (!gDir.exists() || !headFile(projectId).exists()) {
             return@withContext GitRepoState(isInitialized = false)
         }
 
-        val headJson = JSONObject(headFile(projectId).readText())
-        val currentBranch = headJson.optString("branch", "main")
-        val remoteUrl = headJson.optString("remoteUrl", "")
+        val headJson = runCatching { JSONObject(headFile(projectId).readText()) }.getOrNull()
+            ?: return@withContext GitRepoState(isInitialized = false)
+        val currentBranch = headJson.optString("branch", "main").ifBlank { "main" }
+        var remoteUrl = headJson.optString("remoteUrl", "")
+        if (remoteUrl.isBlank()) {
+            val discovered = parseOriginUrlFromGitConfig(File(gitRootDir(projectId), "config"))
+            if (discovered.isNotBlank()) {
+                remoteUrl = discovered
+                headJson.put("remoteUrl", discovered)
+                runCatching { headFile(projectId).writeText(headJson.toString()) }
+            }
+        }
         val lastSyncedSha = headJson.optString("lastSyncedRemoteSha", "")
+        val lastPushedCommitHash = headJson.optString("lastPushedCommitHash", "")
 
         val branchesJson = if (branchesFile(projectId).exists()) {
-            JSONObject(branchesFile(projectId).readText())
+            runCatching { JSONObject(branchesFile(projectId).readText()) }.getOrDefault(JSONObject())
         } else JSONObject().apply { put(currentBranch, "") }
 
         val branchNames = branchesJson.keys().asSequence().toList().sorted()
@@ -112,6 +214,7 @@ class GitEngine(
         val commits = readCommits(projectId)
         val stashes = readStashes(projectId)
         val changes = computeChanges(projectId, headCommitHash, stagedPaths)
+        val aheadCount = computeAheadCount(headCommitHash, lastPushedCommitHash, commits, currentBranch)
 
         GitRepoState(
             isInitialized = true,
@@ -119,6 +222,8 @@ class GitEngine(
             branches = branchNames.ifEmpty { listOf(currentBranch) },
             remoteUrl = remoteUrl,
             lastSyncedRemoteSha = lastSyncedSha,
+            aheadCount = aheadCount,
+            hasUnpushedCommits = aheadCount > 0,
             changes = changes,
             commits = commits,
             stashes = stashes
@@ -134,6 +239,7 @@ class GitEngine(
             put("branch", "main")
             put("remoteUrl", remoteUrl.trim())
             put("lastSyncedRemoteSha", "")
+            put("lastPushedCommitHash", "")
         }
         headFile(projectId).writeText(headJson.toString())
 
@@ -157,16 +263,37 @@ class GitEngine(
                 headJson.put("lastSyncedRemoteSha", remoteSha)
             } else if (!previousUrl.equals(trimmed, ignoreCase = true)) {
                 headJson.put("lastSyncedRemoteSha", "")
+                headJson.put("lastPushedCommitHash", "")
             }
             headFile(projectId).writeText(headJson.toString())
             loadRepoState(projectId)
         }
 
-    private fun saveLastSyncedSha(projectId: String, sha: String) {
+    private fun saveLastSyncedState(projectId: String, sha: String?, pushedCommitHash: String?) {
         if (!headFile(projectId).exists()) return
         val headJson = JSONObject(headFile(projectId).readText())
-        headJson.put("lastSyncedRemoteSha", sha)
+        if (sha != null && sha.isNotBlank()) {
+            headJson.put("lastSyncedRemoteSha", sha)
+        }
+        if (pushedCommitHash != null) {
+            headJson.put("lastPushedCommitHash", pushedCommitHash)
+        }
         headFile(projectId).writeText(headJson.toString())
+    }
+
+    private fun currentHeadCommitHash(projectId: String): String {
+        if (!headFile(projectId).exists() || !branchesFile(projectId).exists()) return ""
+        return runCatching {
+            val branch = JSONObject(headFile(projectId).readText()).optString("branch", "main")
+            JSONObject(branchesFile(projectId).readText()).optString(branch, "")
+        }.getOrDefault("")
+    }
+
+    private fun readLastPushedCommitHash(projectId: String): String {
+        if (!headFile(projectId).exists()) return ""
+        return runCatching {
+            JSONObject(headFile(projectId).readText()).optString("lastPushedCommitHash", "")
+        }.getOrDefault("")
     }
 
     suspend fun toggleStage(projectId: String, relativePath: String): GitRepoState = withContext(Dispatchers.IO) {
@@ -581,10 +708,12 @@ class GitEngine(
                     put("branch", resolvedBranch)
                     put("remoteUrl", repoUrl.trim())
                     put("lastSyncedRemoteSha", remoteHeadSha)
+                    put("lastPushedCommitHash", "")
                 }.toString()
             )
             // Initial text-file commit snapshot (ignore if repo contains only binary files)
             runCatching { commit(project.id, "Clone $owner/$repo ($resolvedBranch)", authorName) }
+            saveLastSyncedState(project.id, remoteHeadSha, currentHeadCommitHash(project.id))
 
             onProgress(
                 CloneProgressUpdate(
@@ -620,10 +749,12 @@ class GitEngine(
         projectId: String,
         token: String,
         authorName: String,
-        fastForwardOnly: Boolean = false
+        fastForwardOnly: Boolean = false,
+        onProgress: (Float?, String) -> Unit = { _, _ -> }
     ): Result<GitRepoState> = withContext(Dispatchers.IO) {
         var tempZip: File? = null
         try {
+            onProgress(null, "Connecting to remote...")
             val state = loadRepoState(projectId)
             val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl)
                 ?: return@withContext Result.failure(IllegalArgumentException("Configure a GitHub remote URL first"))
@@ -642,6 +773,7 @@ class GitEngine(
 
             val cacheDir = fileRepo.getTempCacheDir()
             tempZip = File.createTempFile("pull_${repo.take(24)}_", ".zip", cacheDir)
+            onProgress(0.05f, "Downloading $owner/$repo ($branch)...")
             downloadGitHubArchiveWithFallback(
                 owner = owner,
                 repo = repo,
@@ -649,16 +781,29 @@ class GitEngine(
                 allowMasterFallback = false,
                 token = token,
                 destFile = tempZip,
-                onDownloadProgress = { _, _ -> }
+                onDownloadProgress = { downloaded, total ->
+                    val pct = if (total > 0L) {
+                        (0.05f + (downloaded.toFloat() / total.toFloat()) * 0.50f).coerceIn(0.05f, 0.55f)
+                    } else null
+                    val mb = "%.1f MB".format(downloaded / (1024f * 1024f))
+                    onProgress(pct, "Downloading archive ($mb)...")
+                }
             )
 
+            onProgress(0.58f, "Extracting files...")
             val projectDir = fileRepo.getProjectDir(projectId)
             val extractedPaths = LinkedHashSet<String>()
             val updated = extractGitHubZipArchive(
                 zipFile = tempZip,
                 targetDir = projectDir,
                 checkActive = {},
-                onFileProgress = { _, _, relPath -> extractedPaths.add(relPath) }
+                onFileProgress = { extracted, total, relPath ->
+                    extractedPaths.add(relPath)
+                    if (total > 0 && (extracted % 5 == 0 || extracted == total)) {
+                        val pct = (0.58f + (extracted.toFloat() / total.toFloat()) * 0.32f).coerceIn(0.58f, 0.90f)
+                        onProgress(pct, "Extracting $extracted/$total files...")
+                    }
+                }
             )
 
             if (fastForwardOnly) {
@@ -670,16 +815,27 @@ class GitEngine(
                 }
             }
 
-            if (remoteHeadSha.isNotBlank()) saveLastSyncedSha(projectId, remoteHeadSha)
-
+            onProgress(0.94f, "Updating repository state...")
             val next = loadRepoState(projectId)
             val label = if (fastForwardOnly) "Fast-forward origin/$branch (${remoteHeadSha.take(7)})" else "Pull latest from origin/$branch"
             if (next.changes.isNotEmpty()) {
-                commit(projectId, label, authorName).map {
-                    it.copy(lastSyncMessage = if (fastForwardOnly) "Fast-forwarded $branch ($updated files)" else "Pulled $updated files from $branch")
+                val commitRes = commit(projectId, label, authorName)
+                if (commitRes.isSuccess) {
+                    saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                }
+                onProgress(1f, "Pull complete")
+                commitRes.map {
+                    it.copy(
+                        aheadCount = 0,
+                        hasUnpushedCommits = false,
+                        lastSyncMessage = if (fastForwardOnly) "Fast-forwarded $branch ($updated files)" else "Pulled $updated files from $branch"
+                    )
                 }
             } else {
-                Result.success(next.copy(lastSyncMessage = "Already up to date ($updated files checked)"))
+                saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                onProgress(1f, "Already up to date")
+                val refreshed = loadRepoState(projectId)
+                Result.success(refreshed.copy(lastSyncMessage = "Already up to date ($updated files checked)"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -692,37 +848,86 @@ class GitEngine(
         projectId: String,
         token: String,
         commitMessage: String,
-        force: Boolean = false
+        force: Boolean = false,
+        onProgress: (Float?, String) -> Unit = { _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             if (token.isBlank()) {
-                return@withContext Result.failure(IllegalArgumentException("Add and select a GitHub account in GitHub Hub to push"))
+                return@withContext Result.failure(IllegalArgumentException("Add and select a GitHub account in GitHub Studio to push"))
             }
+            onProgress(0.05f, "Scanning workspace changes...")
             val state = loadRepoState(projectId)
             val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl)
                 ?: return@withContext Result.failure(IllegalArgumentException("Configure a valid GitHub remote URL first"))
             val (owner, repo) = parsed
             val branch = state.currentBranch
 
-            val files = fileRepo.listAllRelativeFiles(projectId)
+            val allWorkingPaths = fileRepo.listAllRelativeFiles(projectId)
                 .filter { isTextTrackedFile(projectId, it) }
-                .take(150)
-                .associateWith { fileRepo.readFile(projectId, it) }
+            val workingMap = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
+
+            val lastPushedHash = readLastPushedCommitHash(projectId)
+            val canUseIncremental = !force && lastPushedHash.isNotBlank() && state.lastSyncedRemoteSha.isNotBlank()
+            val filesToUpload: Map<String, String>
+            val deletedPaths: Set<String>
+            val useBaseTree: Boolean
+
+            if (canUseIncremental) {
+                val baseSnapshot = readSnapshotMap(projectId, lastPushedHash)
+                if (baseSnapshot.isNotEmpty()) {
+                    val changed = linkedMapOf<String, String>()
+                    for ((path, content) in workingMap) {
+                        if (baseSnapshot[path] != content) {
+                            changed[path] = content
+                        }
+                    }
+                    val removed = baseSnapshot.keys.filter { it !in workingMap }.toSet()
+                    if (changed.isEmpty() && removed.isEmpty() && state.aheadCount == 0 && state.changes.isEmpty()) {
+                        return@withContext Result.failure(IllegalStateException("Nothing to push — branch '$branch' is already up to date."))
+                    }
+                    filesToUpload = if (changed.isNotEmpty() || removed.isNotEmpty()) changed else workingMap
+                    deletedPaths = removed
+                    useBaseTree = changed.isNotEmpty() || removed.isNotEmpty()
+                } else {
+                    filesToUpload = workingMap
+                    deletedPaths = emptySet()
+                    useBaseTree = false
+                }
+            } else {
+                filesToUpload = workingMap
+                deletedPaths = emptySet()
+                useBaseTree = false
+            }
+
+            val pushCount = filesToUpload.size + deletedPaths.size
+            val effectiveMessage = commitMessage.trim().ifBlank {
+                state.commits.firstOrNull { it.branch == branch }?.message
+                    ?: if (force) "Force push from RonIDE" else "Push from RonIDE"
+            }
 
             val pushResult = apiClient.pushTreeAtomic(
                 owner = owner,
                 repo = repo,
                 branch = branch,
-                files = files,
-                commitMessage = commitMessage.ifBlank { if (force) "Force push from RonIDE" else "Push from RonIDE" },
+                files = filesToUpload,
+                commitMessage = effectiveMessage,
                 expectedParentSha = state.lastSyncedRemoteSha,
                 force = force,
-                token = token
+                token = token,
+                deletedPaths = deletedPaths,
+                useBaseTree = useBaseTree,
+                onProgress = onProgress
             )
             pushResult.map { newSha ->
-                if (newSha.isNotBlank()) saveLastSyncedSha(projectId, newSha)
+                // Record a local commit if user pushed uncommitted external changes directly
+                if (state.changes.isNotEmpty()) {
+                    runCatching { commit(projectId, effectiveMessage, "Developer") }
+                }
+                if (newSha.isNotBlank()) {
+                    saveLastSyncedState(projectId, newSha, currentHeadCommitHash(projectId))
+                }
                 val prefix = if (force) "Force pushed" else "Pushed"
-                "$prefix ${files.size} files to $owner/$repo ($branch @ ${newSha.take(7)})"
+                "$prefix $pushCount change(s) to $owner/$repo ($branch @ ${newSha.take(7)})"
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -1112,7 +1317,13 @@ class GitEngine(
                     // Reject any traversal segment ("..") or internal .git/ metadata inside archive
                     val segments = stripped.split('/').filter { it.isNotEmpty() && it != "." }
                     if (segments.isEmpty() || segments.any { it == ".." }) return@mapNotNull null
-                    if (segments.first() == ".git" || segments.first() == ProjectFileRepository.GIT_DIR) return@mapNotNull null
+                    val firstSeg = segments.first()
+                    if (firstSeg == ".git" ||
+                        firstSeg == ProjectFileRepository.GIT_DIR ||
+                        firstSeg == ProjectFileRepository.LEGACY_GIT_DIR ||
+                        firstSeg == ProjectFileRepository.HISTORY_DIR ||
+                        firstSeg == ProjectFileRepository.LEGACY_HISTORY_DIR
+                    ) return@mapNotNull null
                     val cleanRel = segments.joinToString("/")
                     entry to cleanRel
                 }

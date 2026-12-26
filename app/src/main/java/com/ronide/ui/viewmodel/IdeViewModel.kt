@@ -1,6 +1,7 @@
 package com.ronide.ui.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
@@ -14,8 +15,10 @@ import com.ronide.data.git.GitCloneNotificationHelper
 import com.ronide.data.git.GitEngine
 import com.ronide.data.git.GitHubApiClient
 import com.ronide.data.git.LocalHistoryStore
+import com.ronide.data.model.BinaryFileType
 import com.ronide.data.update.AppUpdateChecker
 import com.ronide.data.update.UpdateCheckState
+import com.ronide.preview.LocalPreviewServer
 import com.ronide.data.model.CodeLanguage
 import com.ronide.data.model.CodeSnippet
 import com.ronide.data.model.CompletionItem
@@ -392,15 +395,32 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
         val revisions = localHistoryStore.listRevisions(project.id)
         val initialTab = if (entryFile != null) {
-            val content = fileRepository.readFile(project.id, entryFile)
             val fileName = entryFile.substringAfterLast('/')
-            OpenTab(
-                relativePath = entryFile,
-                name = fileName,
-                language = CodeLanguage.fromFileName(fileName),
-                content = TextFieldValue(content, TextRange(0)),
-                savedContent = content
-            )
+            val binaryType = BinaryFileType.fromFileName(fileName)
+            val resolvedFile = fileRepository.resolveProjectFile(project.id, entryFile)
+            if (binaryType != BinaryFileType.NONE && resolvedFile != null) {
+                OpenTab(
+                    relativePath = entryFile,
+                    name = fileName,
+                    language = CodeLanguage.PLAIN_TEXT,
+                    content = TextFieldValue(""),
+                    savedContent = "",
+                    absolutePath = resolvedFile.absolutePath,
+                    binaryType = binaryType,
+                    fileSizeBytes = resolvedFile.length()
+                )
+            } else {
+                val content = fileRepository.readFile(project.id, entryFile)
+                OpenTab(
+                    relativePath = entryFile,
+                    name = fileName,
+                    language = CodeLanguage.fromFileName(fileName),
+                    content = TextFieldValue(content, TextRange(0)),
+                    savedContent = content,
+                    absolutePath = resolvedFile?.absolutePath.orEmpty(),
+                    fileSizeBytes = resolvedFile?.length() ?: 0L
+                )
+            }
         } else null
 
         _uiState.update {
@@ -540,32 +560,56 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val existing = _uiState.value.openTabs.firstOrNull { it.relativePath == relativePath }
         if (existing != null) {
             _uiState.update { it.copy(activeTabPath = relativePath, overlay = WorkspaceOverlay.None) }
-            if (jumpToLine != null) moveCursorToLine(jumpToLine)
-            scheduleDiagnostics(existing.content.text, existing.language)
+            if (!existing.isBinary) {
+                if (jumpToLine != null) moveCursorToLine(jumpToLine)
+                scheduleDiagnostics(existing.content.text, existing.language)
+            } else {
+                _uiState.update { it.copy(completions = emptyList(), diagnostics = emptyList()) }
+            }
             return
         }
 
         viewModelScope.launch {
-            val content = fileRepository.readFile(projectId, relativePath)
             val fileName = relativePath.substringAfterLast('/')
-            val lang = CodeLanguage.fromFileName(fileName)
-            val initialCursor = if (jumpToLine != null) lineOffset(content, jumpToLine) else 0
-            val newTab = OpenTab(
-                relativePath = relativePath,
-                name = fileName,
-                language = lang,
-                content = TextFieldValue(content, TextRange(initialCursor)),
-                savedContent = content
-            )
+            val binaryType = BinaryFileType.fromFileName(fileName)
+            val resolvedFile = fileRepository.resolveProjectFile(projectId, relativePath)
+            val newTab = if (binaryType != BinaryFileType.NONE && resolvedFile != null) {
+                OpenTab(
+                    relativePath = relativePath,
+                    name = fileName,
+                    language = CodeLanguage.PLAIN_TEXT,
+                    content = TextFieldValue(""),
+                    savedContent = "",
+                    absolutePath = resolvedFile.absolutePath,
+                    binaryType = binaryType,
+                    fileSizeBytes = resolvedFile.length()
+                )
+            } else {
+                val content = fileRepository.readFile(projectId, relativePath)
+                val lang = CodeLanguage.fromFileName(fileName)
+                val initialCursor = if (jumpToLine != null) lineOffset(content, jumpToLine) else 0
+                OpenTab(
+                    relativePath = relativePath,
+                    name = fileName,
+                    language = lang,
+                    content = TextFieldValue(content, TextRange(initialCursor)),
+                    savedContent = content,
+                    absolutePath = resolvedFile?.absolutePath.orEmpty(),
+                    fileSizeBytes = resolvedFile?.length() ?: 0L
+                )
+            }
             _uiState.update { state ->
                 state.copy(
                     openTabs = state.openTabs + newTab,
                     activeTabPath = relativePath,
                     overlay = WorkspaceOverlay.None,
-                    completions = emptyList()
+                    completions = emptyList(),
+                    diagnostics = if (newTab.isBinary) emptyList() else state.diagnostics
                 )
             }
-            scheduleDiagnostics(content, lang)
+            if (!newTab.isBinary) {
+                scheduleDiagnostics(newTab.content.text, newTab.language)
+            }
         }
     }
 
@@ -959,6 +1003,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     fun saveActiveFile() {
         val projectId = _uiState.value.activeProject?.id ?: return
         val active = _uiState.value.activeTab ?: return
+        if (active.isBinary) return
         viewModelScope.launch {
             fileRepository.writeFile(projectId, active.relativePath, active.content.text)
             val revs = localHistoryStore.recordSnapshot(projectId, active.relativePath, active.content.text, "Manual Save")
@@ -1520,11 +1565,24 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _uiState.value.activeProject?.id ?: return
         viewModelScope.launch {
             saveAllOpenTabs()
+            reloadOpenTabsFromDisk()
             val gitState = gitEngine.loadRepoState(projectId)
             val statusMap = gitState.changes.associate { it.relativePath to it.status }
             val tree = fileRepository.buildFileTree(projectId, statusMap)
             _uiState.update { it.copy(gitState = gitState, fileTree = tree) }
             refreshGitPanelRemoteData()
+        }
+    }
+
+    /**
+     * Called on Lifecycle ON_RESUME so edits, additions, or deletions performed
+     * from external file managers are immediately reflected in the explorer, editor tabs, and Git status.
+     */
+    fun onAppResumed() {
+        if (_uiState.value.activeProject == null) return
+        viewModelScope.launch {
+            reloadOpenTabsFromDisk(preserveDirty = true)
+            refreshTreeAndGit()
         }
     }
 
@@ -2021,16 +2079,56 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val author = effectiveAuthorName()
         viewModelScope.launch {
             saveAllOpenTabs()
-            _uiState.update { it.copy(gitState = it.gitState.copy(isSyncing = true)) }
-            gitEngine.pullFromRemote(projectId, token, author, fastForwardOnly)
+            _uiState.update {
+                it.copy(
+                    gitState = it.gitState.copy(
+                        isSyncing = true,
+                        syncProgress = null,
+                        syncStatusText = "Connecting to remote..."
+                    )
+                )
+            }
+            gitEngine.pullFromRemote(
+                projectId = projectId,
+                token = token,
+                authorName = author,
+                fastForwardOnly = fastForwardOnly,
+                onProgress = { progress, status ->
+                    _uiState.update {
+                        it.copy(
+                            gitState = it.gitState.copy(
+                                isSyncing = true,
+                                syncProgress = progress,
+                                syncStatusText = status
+                            )
+                        )
+                    }
+                }
+            )
                 .onSuccess { gitState ->
                     reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState.copy(isSyncing = false)) }
+                    _uiState.update {
+                        it.copy(
+                            gitState = gitState.copy(
+                                isSyncing = false,
+                                syncProgress = null,
+                                syncStatusText = ""
+                            )
+                        )
+                    }
                     refreshTreeAndGit()
                     showToast(gitState.lastSyncMessage ?: if (fastForwardOnly) "Fast-forwarded" else "Pulled latest changes")
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(gitState = it.gitState.copy(isSyncing = false)) }
+                    _uiState.update {
+                        it.copy(
+                            gitState = it.gitState.copy(
+                                isSyncing = false,
+                                syncProgress = null,
+                                syncStatusText = ""
+                            )
+                        )
+                    }
                     showToast(err.message ?: "Pull failed")
                 }
         }
@@ -2041,15 +2139,56 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val token = effectiveGitHubToken()
         viewModelScope.launch {
             saveAllOpenTabs()
-            _uiState.update { it.copy(gitState = it.gitState.copy(isSyncing = true)) }
-            gitEngine.pushToRemote(projectId, token, commitMessage, force)
+            _uiState.update {
+                it.copy(
+                    gitState = it.gitState.copy(
+                        isSyncing = true,
+                        syncProgress = 0.02f,
+                        syncStatusText = "Preparing push..."
+                    )
+                )
+            }
+            gitEngine.pushToRemote(
+                projectId = projectId,
+                token = token,
+                commitMessage = commitMessage,
+                force = force,
+                onProgress = { progress, status ->
+                    _uiState.update {
+                        it.copy(
+                            gitState = it.gitState.copy(
+                                isSyncing = true,
+                                syncProgress = progress,
+                                syncStatusText = status
+                            )
+                        )
+                    }
+                }
+            )
                 .onSuccess { msg ->
                     val refreshed = gitEngine.loadRepoState(projectId)
-                    _uiState.update { it.copy(gitState = refreshed.copy(isSyncing = false, lastSyncMessage = msg)) }
+                    _uiState.update {
+                        it.copy(
+                            gitState = refreshed.copy(
+                                isSyncing = false,
+                                syncProgress = null,
+                                syncStatusText = "",
+                                lastSyncMessage = msg
+                            )
+                        )
+                    }
                     showToast(msg)
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(gitState = it.gitState.copy(isSyncing = false)) }
+                    _uiState.update {
+                        it.copy(
+                            gitState = it.gitState.copy(
+                                isSyncing = false,
+                                syncProgress = null,
+                                syncStatusText = ""
+                            )
+                        )
+                    }
                     showToast(err.message ?: "Push failed")
                 }
         }
@@ -2956,6 +3095,30 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 activePath != null -> activePath
                 else -> allFiles.firstOrNull() ?: "index.html"
             }
+
+            val isHtmlOrWeb = entry.endsWith(".html", true) || entry.endsWith(".htm", true) || entry.endsWith(".svg", true)
+            if (state.settings.openHtmlPreviewInBrowser && isHtmlOrWeb) {
+                runCatching {
+                    val projectDir = fileRepository.getProjectDir(projectId)
+                    val url = withContext(Dispatchers.IO) {
+                        LocalPreviewServer.startAndBuildUrl(
+                            rootDir = projectDir,
+                            entryRelativePath = entry,
+                            preferredPort = state.settings.previewServerPort
+                        )
+                    }
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    getApplication<Application>().startActivity(intent)
+                    showToast("Serving preview at $url")
+                }.onFailure { err ->
+                    showToast("Failed to open browser preview: ${err.message}")
+                    _uiState.update { it.copy(overlay = WorkspaceOverlay.Preview(entry), consoleLogs = emptyList()) }
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(overlay = WorkspaceOverlay.Preview(entry), consoleLogs = emptyList()) }
         }
     }
@@ -3234,23 +3397,29 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun reloadOpenTabsFromDisk() {
+    private suspend fun reloadOpenTabsFromDisk(preserveDirty: Boolean = false) {
         val projectId = _uiState.value.activeProject?.id ?: return
         val currentTabs = _uiState.value.openTabs
         val updatedTabs = withContext(Dispatchers.IO) {
             currentTabs.mapNotNull { tab ->
                 val file = fileRepository.resolveProjectFile(projectId, tab.relativePath)
                 if (file != null && file.exists()) {
-                    val diskText = runCatching { file.readText() }.getOrNull() ?: return@mapNotNull null
-                    if (diskText == tab.savedContent && !tab.isDirty) {
+                    if (tab.isBinary) {
+                        tab.copy(absolutePath = file.absolutePath, fileSizeBytes = file.length())
+                    } else if (preserveDirty && tab.isDirty) {
                         tab
                     } else {
-                        tab.copy(
-                            content = TextFieldValue(diskText, TextRange(0)),
-                            savedContent = diskText,
-                            undoStack = emptyList(),
-                            redoStack = emptyList()
-                        )
+                        val diskText = runCatching { file.readText() }.getOrNull() ?: return@mapNotNull null
+                        if (diskText == tab.savedContent && !tab.isDirty) {
+                            tab
+                        } else {
+                            tab.copy(
+                                content = TextFieldValue(diskText, TextRange(0)),
+                                savedContent = diskText,
+                                undoStack = emptyList(),
+                                redoStack = emptyList()
+                            )
+                        }
                     }
                 } else null
             }

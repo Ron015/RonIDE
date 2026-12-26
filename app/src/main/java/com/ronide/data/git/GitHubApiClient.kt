@@ -341,12 +341,18 @@ class GitHubApiClient {
         commitMessage: String,
         expectedParentSha: String,
         force: Boolean,
-        token: String
+        token: String,
+        deletedPaths: Set<String> = emptySet(),
+        useBaseTree: Boolean = false,
+        onProgress: (Float?, String) -> Unit = { _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
         if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("Select a GitHub account with repo permissions to push"))
-        if (files.isEmpty()) return@withContext Result.failure(IllegalArgumentException("No files to push"))
+        if (files.isEmpty() && deletedPaths.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("No files to push"))
+        }
 
         runCatching {
+            onProgress(0.10f, "Checking remote branch '$branch'...")
             val encodedBranch = URLEncoder.encode(branch, "UTF-8").replace("%2F", "/")
             val refUrl = "https://api.github.com/repos/$owner/$repo/git/ref/heads/$encodedBranch"
             val refRes = execute("GET", refUrl, token)
@@ -361,7 +367,9 @@ class GitHubApiClient {
                 val defaultSha = fetchBranchHeadSha(owner, repo, defaultBranch, token)
                 if (defaultSha == null) {
                     // Empty repo: bootstrap first file via Contents API so Git Data API refs exist
-                    val firstEntry = files.entries.first()
+                    onProgress(0.25f, "Initializing empty repository...")
+                    val firstEntry = files.entries.firstOrNull()
+                        ?: error("Cannot initialize an empty repository with only deletions")
                     val encoded = Base64.encodeToString(firstEntry.value.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                     val initBody = JSONObject().apply {
                         put("message", commitMessage.ifBlank { "Initial commit from RonIDE" })
@@ -377,19 +385,43 @@ class GitHubApiClient {
                     if (!initRes.isSuccess) error(initRes.errorMessage("Failed to initialize empty repository"))
                     if (files.size == 1) {
                         val newSha = JSONObject(initRes.body).optJSONObject("commit")?.optString("sha", "") ?: ""
+                        onProgress(1f, "Push complete")
                         return@runCatching newSha
                     }
-                    // Continue pushing full tree on top of initial commit
                     val bootstrapSha = fetchBranchHeadSha(owner, repo, branch, token)
                         ?: error("Initialized repo but could not read branch HEAD")
                     return@runCatching createCommitAndUpdateRef(
-                        owner, repo, branch, encodedBranch, files, commitMessage, bootstrapSha, createRef = false, force = true, token = token
+                        owner = owner,
+                        repo = repo,
+                        branch = branch,
+                        encodedBranch = encodedBranch,
+                        files = files,
+                        deletedPaths = emptySet(),
+                        baseTreeSha = null,
+                        commitMessage = commitMessage,
+                        parentSha = bootstrapSha,
+                        createRef = false,
+                        force = true,
+                        token = token,
+                        onProgress = onProgress
                     )
                 }
 
-                // Create a new remote branch off default branch HEAD
+                val baseTreeSha = if (useBaseTree) fetchCommitTreeSha(owner, repo, defaultSha, token) else null
                 return@runCatching createCommitAndUpdateRef(
-                    owner, repo, branch, encodedBranch, files, commitMessage, defaultSha, createRef = true, force = force, token = token
+                    owner = owner,
+                    repo = repo,
+                    branch = branch,
+                    encodedBranch = encodedBranch,
+                    files = files,
+                    deletedPaths = if (baseTreeSha != null) deletedPaths else emptySet(),
+                    baseTreeSha = baseTreeSha,
+                    commitMessage = commitMessage,
+                    parentSha = defaultSha,
+                    createRef = true,
+                    force = force,
+                    token = token,
+                    onProgress = onProgress
                 )
             }
 
@@ -400,19 +432,35 @@ class GitHubApiClient {
                 error("Non-fast-forward rejected: remote '$branch' moved to ${remoteHeadSha.take(7)}. Pull / Fast-Forward first, or use Force Push.")
             }
 
+            val baseTreeSha = if (useBaseTree) {
+                onProgress(0.22f, "Resolving base tree...")
+                fetchCommitTreeSha(owner, repo, remoteHeadSha, token)
+            } else null
+
             createCommitAndUpdateRef(
                 owner = owner,
                 repo = repo,
                 branch = branch,
                 encodedBranch = encodedBranch,
                 files = files,
+                deletedPaths = if (baseTreeSha != null) deletedPaths else emptySet(),
+                baseTreeSha = baseTreeSha,
                 commitMessage = commitMessage,
                 parentSha = remoteHeadSha,
                 createRef = false,
                 force = force,
-                token = token
+                token = token,
+                onProgress = onProgress
             )
         }
+    }
+
+    private fun fetchCommitTreeSha(owner: String, repo: String, commitSha: String, token: String): String? {
+        val res = execute("GET", "https://api.github.com/repos/$owner/$repo/git/commits/$commitSha", token)
+        if (!res.isSuccess) return null
+        return runCatching {
+            JSONObject(res.body).optJSONObject("tree")?.optString("sha", "")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private fun createCommitAndUpdateRef(
@@ -421,14 +469,20 @@ class GitHubApiClient {
         branch: String,
         encodedBranch: String,
         files: Map<String, String>,
+        deletedPaths: Set<String>,
+        baseTreeSha: String?,
         commitMessage: String,
         parentSha: String,
         createRef: Boolean,
         force: Boolean,
-        token: String
+        token: String,
+        onProgress: (Float?, String) -> Unit
     ): String {
+        val totalEntries = files.size + deletedPaths.size
+        onProgress(0.42f, "Uploading $totalEntries change(s)...")
+
         val treeArray = JSONArray()
-        files.entries.take(80).forEach { (path, content) ->
+        files.entries.forEach { (path, content) ->
             treeArray.put(
                 JSONObject().apply {
                     put("path", path)
@@ -438,14 +492,32 @@ class GitHubApiClient {
                 }
             )
         }
+        if (baseTreeSha != null) {
+            deletedPaths.forEach { path ->
+                if (path !in files) {
+                    treeArray.put(
+                        JSONObject().apply {
+                            put("path", path)
+                            put("mode", "100644")
+                            put("type", "blob")
+                            put("sha", JSONObject.NULL)
+                        }
+                    )
+                }
+            }
+        }
 
         val treePayload = JSONObject().apply {
+            if (!baseTreeSha.isNullOrBlank()) {
+                put("base_tree", baseTreeSha)
+            }
             put("tree", treeArray)
         }
         val treeRes = execute("POST", "https://api.github.com/repos/$owner/$repo/git/trees", token, treePayload.toString())
         if (!treeRes.isSuccess) error(treeRes.errorMessage("Failed to create Git tree"))
         val treeSha = JSONObject(treeRes.body).optString("sha", "").ifBlank { error("Missing tree SHA") }
 
+        onProgress(0.72f, "Creating commit...")
         val commitPayload = JSONObject().apply {
             put("message", commitMessage.ifBlank { "Push from RonIDE" })
             put("tree", treeSha)
@@ -457,6 +529,7 @@ class GitHubApiClient {
         if (!commitRes.isSuccess) error(commitRes.errorMessage("Failed to create remote commit"))
         val newCommitSha = JSONObject(commitRes.body).optString("sha", "").ifBlank { error("Missing commit SHA") }
 
+        onProgress(0.88f, "Updating branch '$branch'...")
         if (createRef) {
             val createRefBody = JSONObject().apply {
                 put("ref", "refs/heads/$branch")
@@ -477,6 +550,7 @@ class GitHubApiClient {
             )
             if (!patchRes.isSuccess) error(patchRes.errorMessage("Failed to update remote ref"))
         }
+        onProgress(1f, "Push complete")
         return newCommitSha
     }
 

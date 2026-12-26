@@ -37,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,9 +55,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ronide.R
 import com.ronide.data.git.GitHubApiClient
 import com.ronide.data.model.GitCommit
 import com.ronide.data.model.GitFileChange
@@ -185,7 +188,12 @@ fun GitPanelContent(
                         Icon(Icons.Rounded.NewReleases, contentDescription = "GitHub Releases", tint = Color(0xFFFBBF24), modifier = Modifier.size(17.dp))
                     }
                     IconButton(onClick = onOpenGitHubHub, modifier = Modifier.size(32.dp).testTag("git_panel_github_hub_btn")) {
-                        Icon(Icons.Rounded.Hub, contentDescription = "Open GitHub Studio", tint = palette.gutterText, modifier = Modifier.size(17.dp))
+                        Icon(
+                            painter = painterResource(R.drawable.ic_github),
+                            contentDescription = "Open GitHub Studio",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
@@ -273,38 +281,101 @@ fun GitPanelContent(
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                val canPull = hasRemote && !gitState.isSyncing
+                val canPush = hasRemote && !gitState.isSyncing &&
+                    (gitState.aheadCount > 0 || gitState.hasUnpushedCommits || gitState.changes.isNotEmpty())
+                val pushLabel = if (gitState.aheadCount > 0) "Push (${gitState.aheadCount})" else "Push"
                 GitSyncChip(
                     label = "Pull",
                     icon = Icons.Rounded.CloudDownload,
                     tint = palette.accent,
-                    enabled = !gitState.isSyncing,
-                    modifier = Modifier.weight(1f),
+                    enabled = canPull,
+                    modifier = Modifier.weight(1f).testTag("git_pull_btn"),
                     onClick = { onPullRemote(false) }
                 )
                 GitSyncChip(
                     label = "FF Pull",
                     icon = Icons.Rounded.FastForward,
                     tint = palette.accent,
-                    enabled = !gitState.isSyncing,
-                    modifier = Modifier.weight(1f),
+                    enabled = canPull,
+                    modifier = Modifier.weight(1f).testTag("git_ff_pull_btn"),
                     onClick = { onPullRemote(true) }
                 )
                 GitSyncChip(
-                    label = "Push",
+                    label = pushLabel,
                     icon = Icons.Rounded.CloudUpload,
                     tint = palette.runGreen,
-                    enabled = !gitState.isSyncing,
-                    modifier = Modifier.weight(1f),
+                    enabled = canPush,
+                    modifier = Modifier.weight(1f).testTag("git_push_btn"),
                     onClick = { onPushRemote(commitMsg, false) }
                 )
                 GitSyncChip(
                     label = "Force",
                     icon = Icons.Rounded.Bolt,
                     tint = palette.diffRemoveText,
-                    enabled = !gitState.isSyncing,
-                    modifier = Modifier.weight(1f),
+                    enabled = canPull,
+                    modifier = Modifier.weight(1f).testTag("git_force_push_btn"),
                     onClick = { showForcePushConfirm = true }
                 )
+            }
+
+            if (gitState.isSyncing) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceChrome)
+                        .padding(horizontal = 10.dp)
+                        .padding(bottom = 8.dp)
+                        .testTag("git_sync_progress_container"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val progress = gitState.syncProgress
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = gitState.syncStatusText.ifBlank { "Syncing with remote..." },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (progress != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "${(progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accent
+                            )
+                        }
+                    }
+                    if (progress != null) {
+                        LinearProgressIndicator(
+                            progress = { progress.coerceIn(0f, 1f) },
+                            color = palette.accent,
+                            trackColor = palette.surfaceElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .testTag("git_sync_progress_bar")
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = palette.accent,
+                            trackColor = palette.surfaceElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .testTag("git_sync_progress_bar")
+                        )
+                    }
+                }
             }
 
             // Full-Label Scrollable Section Tabs (Zero Truncated Micro-Labels)
