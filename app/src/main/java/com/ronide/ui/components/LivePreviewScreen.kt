@@ -3,6 +3,8 @@ package com.ronide.ui.components
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.Message
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.DeveloperMode
@@ -192,6 +195,9 @@ fun LivePreviewScreen(
     var consoleFilter by remember { mutableStateOf<ConsoleLevel?>(null) }
     var replInput by remember { mutableStateOf("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var popupWebView by remember { mutableStateOf<WebView?>(null) }
+    var popupTitle by remember { mutableStateOf("Popup") }
+    var popupUrl by remember { mutableStateOf("") }
 
     val emulationRef = remember { AtomicReference(ViewportEmulationSpec()) }
     val erudaEnabledRef = remember { AtomicBoolean(erudaEnabledByDefault) }
@@ -561,10 +567,21 @@ fun LivePreviewScreen(
                                 projectDir = projectDir,
                                 entryUrl = entryUrl,
                                 isDesktopUa = false,
+                                isFullMode = true,
                                 initialScalePercent = 0,
                                 emulationRef = emulationRef,
                                 erudaEnabledRef = erudaEnabledRef,
                                 onWebViewReady = { webViewRef = it },
+                                onOpenPopup = { child, title, url ->
+                                    popupTitle = title
+                                    popupUrl = url
+                                    popupWebView = child
+                                },
+                                onPopupMetaUpdate = { title, url ->
+                                    if (!title.isNullOrBlank()) popupTitle = title
+                                    if (!url.isNullOrBlank()) popupUrl = url
+                                },
+                                onClosePopup = { popupWebView = null },
                                 onAppendLog = onAppendLog,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -636,10 +653,21 @@ fun LivePreviewScreen(
                                                 projectDir = projectDir,
                                                 entryUrl = entryUrl,
                                                 isDesktopUa = isDesktopUa,
+                                                isFullMode = false,
                                                 initialScalePercent = initialScalePct,
                                                 emulationRef = emulationRef,
                                                 erudaEnabledRef = erudaEnabledRef,
                                                 onWebViewReady = { webViewRef = it },
+                                                onOpenPopup = { child, title, url ->
+                                                    popupTitle = title
+                                                    popupUrl = url
+                                                    popupWebView = child
+                                                },
+                                                onPopupMetaUpdate = { title, url ->
+                                                    if (!title.isNullOrBlank()) popupTitle = title
+                                                    if (!url.isNullOrBlank()) popupUrl = url
+                                                },
+                                                onClosePopup = { popupWebView = null },
                                                 onAppendLog = onAppendLog,
                                                 modifier = Modifier.fillMaxSize()
                                             )
@@ -901,6 +929,98 @@ fun LivePreviewScreen(
                 }
             }
         }
+
+        // In-tree modal overlay for window.open / target="_blank" popup windows
+        val activePopup = popupWebView
+        if (activePopup != null) {
+            BackHandler { popupWebView = null }
+            val scrimInteraction = remember { MutableInteractionSource() }
+            val cardInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xA6000000))
+                    .clickable(
+                        interactionSource = scrimInteraction,
+                        indication = null,
+                        onClick = {}
+                    )
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.surfaceChrome,
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = cardInteraction,
+                            indication = null,
+                            onClick = {}
+                        )
+                        .testTag("preview_popup_window_dialog")
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surfaceElevated)
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = popupTitle.ifBlank { "Popup" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (popupUrl.isNotBlank()) {
+                                    Text(
+                                        text = popupUrl,
+                                        style = TextStyle(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.sp,
+                                            color = palette.gutterText
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { popupWebView = null },
+                                modifier = Modifier.testTag("preview_popup_close_btn")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Close Popup",
+                                    tint = palette.textPrimary
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = palette.borderSubtle)
+                        key(activePopup) {
+                            AndroidView(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                factory = { activePopup },
+                                onRelease = { child ->
+                                    runCatching {
+                                        child.stopLoading()
+                                        child.destroy()
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -910,10 +1030,14 @@ private fun PreviewWebViewHost(
     projectDir: File,
     entryUrl: String,
     isDesktopUa: Boolean,
+    isFullMode: Boolean,
     initialScalePercent: Int,
     emulationRef: AtomicReference<ViewportEmulationSpec>,
     erudaEnabledRef: AtomicBoolean,
     onWebViewReady: (WebView) -> Unit,
+    onOpenPopup: (WebView, String, String) -> Unit,
+    onPopupMetaUpdate: (String?, String?) -> Unit,
+    onClosePopup: () -> Unit,
     onAppendLog: (ConsoleLevel, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -921,20 +1045,36 @@ private fun PreviewWebViewHost(
         modifier = modifier,
         factory = { ctx ->
             WebView.setWebContentsDebuggingEnabled(true)
+            fun configurePreviewSettings(view: WebView, desktopUa: Boolean, fullMode: Boolean, scalePct: Int) {
+                view.layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                view.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    allowContentAccess = true
+                    allowFileAccess = false
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    defaultTextEncodingName = "UTF-8"
+                    textZoom = 100
+                    useWideViewPort = true
+                    // Disable overview zoom-out so pages, modals, and fixed bottom popups render at true browser scale
+                    loadWithOverviewMode = false
+                    mediaPlaybackRequiresUserGesture = false
+                    javaScriptCanOpenWindowsAutomatically = true
+                    setSupportMultipleWindows(true)
+                    setSupportZoom(true)
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                    userAgentString = if (desktopUa) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+                }
+                view.setInitialScale(if (fullMode) 0 else scalePct)
+            }
+
             WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowContentAccess = true
-                settings.allowFileAccess = false
-                settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                settings.setSupportZoom(true)
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-                settings.userAgentString = if (isDesktopUa) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
-                setInitialScale(initialScalePercent)
+                configurePreviewSettings(this, isDesktopUa, isFullMode, initialScalePercent)
 
                 addJavascriptInterface(
                     RonConsoleBridge { lvl, msg ->
@@ -959,6 +1099,69 @@ private fun PreviewWebViewHost(
                         }
                         return true
                     }
+
+                    override fun onCreateWindow(
+                        view: WebView,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?
+                    ): Boolean {
+                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                        val childWebView = WebView(view.context).apply {
+                            configurePreviewSettings(this, desktopUa = isDesktopUa, fullMode = true, scalePct = 0)
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onReceivedTitle(v: WebView?, title: String?) {
+                                    post { onPopupMetaUpdate(title, v?.url) }
+                                }
+
+                                override fun onCloseWindow(window: WebView?) {
+                                    post { onClosePopup() }
+                                }
+
+                                override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                                    val lvl = when (consoleMessage.messageLevel()) {
+                                        ConsoleMessage.MessageLevel.ERROR -> ConsoleLevel.ERROR
+                                        ConsoleMessage.MessageLevel.WARNING -> ConsoleLevel.WARN
+                                        ConsoleMessage.MessageLevel.TIP -> ConsoleLevel.INFO
+                                        else -> ConsoleLevel.LOG
+                                    }
+                                    post {
+                                        onAppendLog(
+                                            lvl,
+                                            "[popup] ${consoleMessage.message()} (Ln ${consoleMessage.lineNumber()})"
+                                        )
+                                    }
+                                    return true
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    v: WebView,
+                                    request: WebResourceRequest
+                                ): WebResourceResponse? {
+                                    val uri = request.url
+                                    if (uri.host != LOCAL_HOST) return super.shouldInterceptRequest(v, request)
+                                    val rel = uri.path?.trimStart('/').orEmpty().ifEmpty { "index.html" }
+                                    return serveLocalProjectResource(
+                                        projectDir = projectDir,
+                                        relativePath = rel,
+                                        viewportSpec = ViewportEmulationSpec(isFull = true),
+                                        injectEruda = false,
+                                        isMainFrame = request.isForMainFrame
+                                    )
+                                }
+
+                                override fun onPageFinished(v: WebView, url: String?) {
+                                    super.onPageFinished(v, url)
+                                    post { onPopupMetaUpdate(v.title, url) }
+                                }
+                            }
+                        }
+                        transport.webView = childWebView
+                        resultMsg.sendToTarget()
+                        post { onOpenPopup(childWebView, "Popup", "") }
+                        return true
+                    }
                 }
 
                 webViewClient = object : WebViewClient() {
@@ -973,7 +1176,8 @@ private fun PreviewWebViewHost(
                             projectDir = projectDir,
                             relativePath = rel,
                             viewportSpec = emulationRef.get(),
-                            injectEruda = erudaEnabledRef.get()
+                            injectEruda = erudaEnabledRef.get(),
+                            isMainFrame = request.isForMainFrame
                         )
                     }
 
@@ -988,6 +1192,13 @@ private fun PreviewWebViewHost(
 
                 loadUrl(entryUrl)
                 onWebViewReady(this)
+            }
+        },
+        onRelease = { view ->
+            runCatching {
+                view.stopLoading()
+                view.removeJavascriptInterface("RonBridge")
+                view.destroy()
             }
         }
     )
@@ -1042,19 +1253,32 @@ fun ConsoleEntryRow(entry: ConsoleEntry) {
 
 private val VIEWPORT_META_REGEX = Regex(
     """<meta\s+[^>]*name\s*=\s*["']viewport["'][^>]*>""",
-    setOf(RegexOption.IGNORE_CASE)
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
 )
+
+private val DOCTYPE_REGEX = Regex("""<!DOCTYPE\s+[^>]*>""", RegexOption.IGNORE_CASE)
+private val HTML_OPEN_REGEX = Regex("""<html[^>]*>""", RegexOption.IGNORE_CASE)
+private val HEAD_OPEN_REGEX = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE)
 
 private fun patchHtmlForPreview(
     html: String,
     spec: ViewportEmulationSpec,
     injectEruda: Boolean
 ): String {
-    val viewportMeta = if (!spec.isFull && spec.targetWidthCss != null) {
-        """<meta name="viewport" content="width=${spec.targetWidthCss}, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes">"""
+    val hasViewport = VIEWPORT_META_REGEX.containsMatchIn(html)
+    val shouldForceViewport = !spec.isFull && spec.targetWidthCss != null
+    val baseHtml = if (shouldForceViewport) {
+        VIEWPORT_META_REGEX.replace(html, "")
     } else {
-        // Ensure pinch-to-zoom is ALWAYS enabled even in Responsive mode
-        """<meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=0.25, maximum-scale=5.0, user-scalable=yes">"""
+        html
+    }
+
+    val viewportMeta = when {
+        shouldForceViewport ->
+            """<meta name="viewport" content="width=${spec.targetWidthCss}, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes">"""
+        !hasViewport ->
+            """<meta name="viewport" content="width=device-width, initial-scale=1.0">"""
+        else -> ""
     }
 
     val earlyHeadHook = if (injectEruda) {
@@ -1063,12 +1287,23 @@ private fun patchHtmlForPreview(
         ""
     }
 
-    val stripped = VIEWPORT_META_REGEX.replace(html, "")
-    val headMatch = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).find(stripped)
-    val withHead = if (headMatch != null) {
-        stripped.substring(0, headMatch.range.last + 1) + "\n" + viewportMeta + "\n" + earlyHeadHook + stripped.substring(headMatch.range.last + 1)
+    val headPayload = listOf(viewportMeta, earlyHeadHook).filter { it.isNotEmpty() }.joinToString("\n")
+    val withHead = if (headPayload.isEmpty()) {
+        baseHtml
     } else {
-        "$viewportMeta\n$earlyHeadHook\n$stripped"
+        val headMatch = HEAD_OPEN_REGEX.find(baseHtml)
+        val htmlMatch = HTML_OPEN_REGEX.find(baseHtml)
+        val doctypeMatch = DOCTYPE_REGEX.find(baseHtml)
+        when {
+            headMatch != null ->
+                baseHtml.substring(0, headMatch.range.last + 1) + "\n" + headPayload + "\n" + baseHtml.substring(headMatch.range.last + 1)
+            htmlMatch != null ->
+                baseHtml.substring(0, htmlMatch.range.last + 1) + "\n<head>\n" + headPayload + "\n</head>\n" + baseHtml.substring(htmlMatch.range.last + 1)
+            doctypeMatch != null ->
+                baseHtml.substring(0, doctypeMatch.range.last + 1) + "\n" + headPayload + "\n" + baseHtml.substring(doctypeMatch.range.last + 1)
+            else ->
+                "$headPayload\n$baseHtml"
+        }
     }
 
     if (!injectEruda) return withHead
@@ -1086,7 +1321,8 @@ private fun serveLocalProjectResource(
     projectDir: File,
     relativePath: String,
     viewportSpec: ViewportEmulationSpec,
-    injectEruda: Boolean
+    injectEruda: Boolean,
+    isMainFrame: Boolean = true
 ): WebResourceResponse {
     val target = File(projectDir, relativePath)
     if (!target.canonicalPath.startsWith(projectDir.canonicalPath) || !target.exists() || !target.isFile) {
@@ -1095,11 +1331,11 @@ private fun serveLocalProjectResource(
     }
 
     val ext = target.extension.lowercase()
-    if (ext == "md" || ext == "markdown") {
+    if (isMainFrame && (ext == "md" || ext == "markdown")) {
         val rendered = patchHtmlForPreview(wrapMarkdownAsHtml(target.name, target.readText()), viewportSpec, injectEruda)
         return WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(rendered.toByteArray()))
     }
-    if (ext == "svg") {
+    if (isMainFrame && ext == "svg") {
         val rendered = patchHtmlForPreview(wrapSvgAsHtml(target.name, target.readText()), viewportSpec, injectEruda)
         return WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(rendered.toByteArray()))
     }
@@ -1109,19 +1345,32 @@ private fun serveLocalProjectResource(
         return WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(patched.toByteArray()))
     }
 
-    val mime = when (ext) {
-        "css" -> "text/css"
-        "js", "mjs", "jsx" -> "application/javascript"
-        "ts", "tsx" -> "text/plain"
-        "json" -> "application/json"
-        "png" -> "image/png"
-        "jpg", "jpeg" -> "image/jpeg"
-        "webp" -> "image/webp"
-        "gif" -> "image/gif"
-        "xml" -> "application/xml"
-        else -> "text/plain"
+    val (mime, encoding) = when (ext) {
+        "css" -> "text/css" to "UTF-8"
+        "js", "mjs", "jsx" -> "application/javascript" to "UTF-8"
+        "ts", "tsx", "txt", "csv" -> "text/plain" to "UTF-8"
+        "json", "map" -> "application/json" to "UTF-8"
+        "xml" -> "application/xml" to "UTF-8"
+        "svg" -> "image/svg+xml" to "UTF-8"
+        "png" -> "image/png" to null
+        "jpg", "jpeg" -> "image/jpeg" to null
+        "webp" -> "image/webp" to null
+        "avif" -> "image/avif" to null
+        "gif" -> "image/gif" to null
+        "ico" -> "image/x-icon" to null
+        "woff2" -> "font/woff2" to null
+        "woff" -> "font/woff" to null
+        "ttf" -> "font/ttf" to null
+        "otf" -> "font/otf" to null
+        "wasm" -> "application/wasm" to null
+        "mp3" -> "audio/mpeg" to null
+        "wav" -> "audio/wav" to null
+        "ogg" -> "audio/ogg" to null
+        "mp4" -> "video/mp4" to null
+        "webm" -> "video/webm" to null
+        else -> "application/octet-stream" to null
     }
-    return WebResourceResponse(mime, "UTF-8", FileInputStream(target))
+    return WebResourceResponse(mime, encoding, FileInputStream(target))
 }
 
 private fun wrapMarkdownAsHtml(title: String, markdown: String): String {
@@ -1271,24 +1520,24 @@ private val ERUDA_BOOT_JS = """
     if (window.eruda && window.__ronideErudaReady) return;
     var existing = document.getElementById('__ronide_eruda_root');
     if (existing) {
-      if (openNow) {
-        var p = document.getElementById('__ronide_eruda_panel');
-        if (p) p.style.display = 'flex';
+      if (openNow && window.__ronideShowBuiltIn) {
+        window.__ronideShowBuiltIn();
       }
       return;
     }
     var root = document.createElement('div');
     root.id = '__ronide_eruda_root';
-    root.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;font-family:monospace;';
+    root.style.cssText = 'all:initial;position:fixed;right:0;bottom:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;';
+    var shadow = root.attachShadow ? root.attachShadow({ mode: 'open' }) : root;
 
     var fab = document.createElement('button');
     fab.id = '__ronide_eruda_fab';
     fab.textContent = '⚙';
-    fab.style.cssText = 'width:44px;height:44px;border-radius:22px;border:2px solid #38bdf8;background:#0f172a;color:#38bdf8;font-size:20px;box-shadow:0 4px 16px rgba(0,0,0,0.55);cursor:pointer;display:flex;align-items:center;justify-content:center;';
+    fab.style.cssText = 'position:fixed;right:12px;bottom:12px;width:44px;height:44px;border-radius:22px;border:2px solid #38bdf8;background:#0f172a;color:#38bdf8;font-size:20px;box-shadow:0 4px 16px rgba(0,0,0,0.55);cursor:pointer;display:flex;align-items:center;justify-content:center;pointer-events:auto;box-sizing:border-box;margin:0;padding:0;z-index:2147483647;';
 
     var panel = document.createElement('div');
     panel.id = '__ronide_eruda_panel';
-    panel.style.cssText = 'display:' + ((openNow || window.__ronideWantShow) ? 'flex' : 'none') + ';flex-direction:column;position:fixed;left:0;right:0;bottom:0;height:52vh;background:#0f172a;color:#e2e8f0;border-top:2px solid #38bdf8;z-index:2147483646;font-size:12px;box-shadow:0 -6px 24px rgba(0,0,0,0.6);';
+    panel.style.cssText = 'display:' + ((openNow || window.__ronideWantShow) ? 'flex' : 'none') + ';flex-direction:column;position:fixed;left:0;right:0;bottom:0;height:52vh;background:#0f172a;color:#e2e8f0;border-top:2px solid #38bdf8;z-index:2147483646;font-family:monospace;font-size:12px;box-shadow:0 -6px 24px rgba(0,0,0,0.6);pointer-events:auto;box-sizing:border-box;margin:0;padding:0;';
 
     var activeTab = 'console';
     panel.innerHTML =
@@ -1307,15 +1556,16 @@ private val ERUDA_BOOT_JS = """
         '<button id="__ronide_eruda_run" style="background:#34d399;color:#042f1e;border:none;border-radius:6px;padding:6px 12px;font-weight:bold;">Run</button>' +
       '</div>';
 
-    root.appendChild(fab);
-    root.appendChild(panel);
+    shadow.appendChild(fab);
+    shadow.appendChild(panel);
     (document.body || document.documentElement).appendChild(root);
 
     function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+    function qs(sel){ return shadow.querySelector(sel); }
 
     function renderTab() {
-      var body = document.getElementById('__ronide_eruda_body');
-      var repl = document.getElementById('__ronide_eruda_repl');
+      var body = qs('#__ronide_eruda_body');
+      var repl = qs('#__ronide_eruda_repl');
       if (!body) return;
       if (repl) repl.style.display = activeTab === 'console' ? 'flex' : 'none';
       if (activeTab === 'console') {
@@ -1368,7 +1618,7 @@ private val ERUDA_BOOT_JS = """
       panel.style.display = open ? 'flex' : 'none';
       if (open) renderTab();
     };
-    var closeBtn = document.getElementById('__ronide_eruda_close');
+    var closeBtn = qs('#__ronide_eruda_close');
     if (closeBtn) closeBtn.onclick = function(){ panel.style.display = 'none'; };
 
     var tabs = panel.querySelectorAll('.__rtab');
@@ -1387,8 +1637,8 @@ private val ERUDA_BOOT_JS = """
       })(tabs[i]);
     }
 
-    var runBtn = document.getElementById('__ronide_eruda_run');
-    var inputEl = document.getElementById('__ronide_eruda_input');
+    var runBtn = qs('#__ronide_eruda_run');
+    var inputEl = qs('#__ronide_eruda_input');
     function evalInput() {
       if (!inputEl) return;
       var code = inputEl.value.trim();
