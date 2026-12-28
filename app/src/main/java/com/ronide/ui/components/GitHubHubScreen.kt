@@ -401,7 +401,7 @@ fun GitHubHubScreen(
                             items(filteredRepos, key = { it.id }) { repo ->
                                 RepoCard(
                                     repo = repo,
-                                    isLinked = gitState.remoteUrl.contains(repo.fullName, ignoreCase = true),
+                                    isLinked = parsedRemote?.let { "${it.first}/${it.second}".equals(repo.fullName, ignoreCase = true) } == true,
                                     onClone = { onCloneRepo(repo.htmlUrl, repo.defaultBranch) },
                                     onLink = { onLinkRemote(repo.htmlUrl) }
                                 )

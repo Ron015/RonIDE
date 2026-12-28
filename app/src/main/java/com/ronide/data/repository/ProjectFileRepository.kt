@@ -1093,6 +1093,16 @@ class ProjectFileRepository(private val context: Context) {
         return if (target.canonicalPath.startsWith(root.canonicalPath)) target else null
     }
 
+    fun getProjectInfo(projectId: String): ProjectInfo? {
+        val dir = getProjectDir(projectId)
+        if (!dir.exists() || !dir.isDirectory) return null
+        return buildProjectInfo(
+            dir = dir,
+            idOverride = projectId,
+            isExternal = isExternalProject(projectId)
+        )
+    }
+
     fun getProjectDir(projectId: String): File {
         val linkedPath = readLinkedProjects()[projectId]
         if (!linkedPath.isNullOrBlank()) {
@@ -1122,20 +1132,51 @@ class ProjectFileRepository(private val context: Context) {
         isExternal: Boolean = false
     ): ProjectInfo {
         val meta = readProjectMeta(dir)
-        val gitDir = File(dir, GIT_DIR)
-        val realGitDir = File(dir, ".git")
+        val realGitDir = File(dir, GIT_DIR)
+        val legacyGitDir = File(dir, LEGACY_GIT_DIR)
+        val headFile = File(realGitDir, "HEAD")
+        val objectsDir = File(realGitDir, "objects")
+        val configFile = File(realGitDir, "config")
+        val ronideHeadJson = File(realGitDir, "ronide/HEAD.json").takeIf { it.isFile }
+            ?: File(realGitDir, "HEAD.json").takeIf { it.isFile }
+            ?: File(legacyGitDir, "HEAD.json").takeIf { it.isFile }
+
         var branch = "main"
         var remote = ""
-        if (gitDir.exists()) {
-            val headFile = File(gitDir, "HEAD.json")
-            if (headFile.exists()) {
-                runCatching {
-                    val json = JSONObject(headFile.readText())
-                    branch = json.optString("branch", "main")
-                    remote = json.optString("remoteUrl", "")
+        if (headFile.isFile) {
+            runCatching {
+                val raw = headFile.readText().trim()
+                if (raw.startsWith("ref: refs/heads/")) {
+                    branch = raw.removePrefix("ref: refs/heads/").trim().ifBlank { "main" }
+                } else if (raw.length >= 7) {
+                    branch = "HEAD@${raw.take(7)}"
                 }
             }
         }
+        if (configFile.isFile) {
+            runCatching {
+                var inOrigin = false
+                for (rawLine in configFile.readLines()) {
+                    val line = rawLine.trim()
+                    if (line.startsWith("[")) {
+                        inOrigin = line.equals("[remote \"origin\"]", ignoreCase = true)
+                        continue
+                    }
+                    if (inOrigin && line.startsWith("url", ignoreCase = true) && line.contains("=")) {
+                        remote = line.substringAfter("=").trim()
+                        break
+                    }
+                }
+            }
+        }
+        if (ronideHeadJson != null) {
+            runCatching {
+                val json = JSONObject(ronideHeadJson.readText())
+                if (remote.isBlank()) remote = json.optString("remoteUrl", "")
+                if (!headFile.isFile) branch = json.optString("branch", branch).ifBlank { branch }
+            }
+        }
+        val hasValidGit = (headFile.isFile && objectsDir.isDirectory) || ronideHeadJson != null
 
         var count = 0
         var latest = dir.lastModified()
@@ -1161,7 +1202,7 @@ class ProjectFileRepository(private val context: Context) {
             templateBadge = meta.optString("badge", if (isExternal) "DIR" else "WEB"),
             fileCount = count,
             lastModified = latest,
-            hasGit = gitDir.exists() || realGitDir.exists(),
+            hasGit = hasValidGit,
             currentBranch = branch,
             remoteUrl = remote,
             isExternal = isExternal

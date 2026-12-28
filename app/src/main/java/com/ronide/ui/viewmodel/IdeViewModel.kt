@@ -455,6 +455,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         if (initialTab != null) {
             scheduleDiagnostics(initialTab.content.text, initialTab.language)
         }
+        if (gitState.remoteUrl.isNotBlank()) {
+            refreshGitPanelRemoteData()
+        }
     }
 
     fun createProject(name: String, template: ProjectTemplate) {
@@ -2017,6 +2020,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     .onSuccess { cloneResult ->
                         val projects = fileRepository.listProjects()
                         val cloned = projects.firstOrNull { it.id == cloneResult.projectId }
+                            ?: fileRepository.getProjectInfo(cloneResult.projectId)
                         if (cloned != null) openProjectInternal(cloned)
 
                         GitCloneNotificationHelper.showCompleted(

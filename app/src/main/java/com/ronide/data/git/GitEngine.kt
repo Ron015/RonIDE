@@ -184,6 +184,9 @@ class GitEngine(
             headJson.put("remoteUrl", snap.remoteUrl)
             headJson.put("branch", snap.branch)
             writeMetaJson(projectId, headJson)
+        } else if (snap.remoteUrl.isBlank() && savedRemoteUrl.isNotBlank()) {
+            // Heal missing remote.origin.url in .git/config from saved metadata
+            runCatching { repoBackend.setRemoteUrl(savedRemoteUrl) }
         }
 
         val remoteTrackingSha = repoBackend.store.resolveRef("refs/remotes/origin/${snap.branch}").orEmpty()
@@ -210,9 +213,21 @@ class GitEngine(
         )
     }
 
-    suspend fun initRepo(projectId: String, remoteUrl: String = ""): GitRepoState = withContext(Dispatchers.IO) {
+    suspend fun initRepo(
+        projectId: String,
+        remoteUrl: String = "",
+        defaultBranch: String = "main"
+    ): GitRepoState = withContext(Dispatchers.IO) {
         val repoBackend = backend(projectId)
-        repoBackend.initRepo(remoteUrl = remoteUrl.trim(), defaultBranch = "main")
+        val trimmedRemote = remoteUrl.trim()
+        val cleanBranch = defaultBranch.trim().ifBlank { "main" }
+        repoBackend.initRepo(remoteUrl = trimmedRemote, defaultBranch = cleanBranch)
+        if (!repoBackend.isInitialized()) {
+            repoBackend.store.initRepo(cleanBranch)
+        }
+        if (trimmedRemote.isNotEmpty() && repoBackend.store.readRemoteOriginUrl().isBlank()) {
+            repoBackend.store.writeRemoteOriginUrl(trimmedRemote)
+        }
         val gDir = gitDir(projectId)
         gDir.mkdirs()
 
@@ -220,7 +235,7 @@ class GitEngine(
             projectId,
             JSONObject().apply {
                 put("branch", repoBackend.store.readCurrentBranch())
-                put("remoteUrl", remoteUrl.trim())
+                put("remoteUrl", trimmedRemote)
                 put("lastSyncedRemoteSha", "")
                 put("lastPushedCommitHash", "")
             }
@@ -565,13 +580,20 @@ class GitEngine(
                 )
             )
 
-            initRepo(project.id, repoUrl.trim())
-            File(gitRootDir(project.id), "HEAD").writeText("ref: refs/heads/$resolvedBranch\n")
+            val canonicalRemote = repoUrl.trim()
+            initRepo(project.id, canonicalRemote, defaultBranch = resolvedBranch)
+            val repoBackend = backend(project.id)
+            if (repoBackend.store.readHeadCommitSha() == null) {
+                File(gitRootDir(project.id), "HEAD").writeText("ref: refs/heads/$resolvedBranch\n")
+            }
+            if (repoBackend.store.readRemoteOriginUrl().isBlank()) {
+                repoBackend.store.writeRemoteOriginUrl(canonicalRemote)
+            }
             writeMetaJson(
                 project.id,
                 JSONObject().apply {
                     put("branch", resolvedBranch)
-                    put("remoteUrl", repoUrl.trim())
+                    put("remoteUrl", canonicalRemote)
                     put("lastSyncedRemoteSha", remoteHeadSha)
                     put("lastPushedCommitHash", "")
                 }

@@ -296,4 +296,33 @@ class RealGitBackendTest {
         val hydrated = pure.loadChangeContents(last)
         assertEquals("content 55\n", hydrated.oldContent)
     }
+
+    @Test
+    fun brokenGitCli_fallsBackCleanlyForInitRemoteStatusAndCommit() {
+        val fakeGit = File(tempDir, "broken_git.sh").apply {
+            writeText("#!/bin/sh\necho 'CANNOT LINK EXECUTABLE' >&2\nexit 127\n")
+            setExecutable(true)
+        }
+        val repoDir = File(tempDir, "cloned_repo").apply { mkdirs() }
+        val backend = RealGitBackend(repoDir, gitBinaryOverride = fakeGit)
+
+        backend.initRepo("https://github.com/user/demo.git", defaultBranch = "master")
+        assertTrue(backend.isInitialized())
+        assertEquals("master", backend.store.readCurrentBranch())
+        assertEquals("https://github.com/user/demo.git", backend.store.readRemoteOriginUrl())
+
+        backend.setRemoteUrl("https://github.com/user/renamed.git")
+        assertEquals("https://github.com/user/renamed.git", backend.store.readRemoteOriginUrl())
+
+        File(repoDir, "index.html").writeText("<h1>hi</h1>\n")
+        val snap = backend.loadSnapshot()
+        assertEquals("master", snap.branch)
+        assertEquals("https://github.com/user/renamed.git", snap.remoteUrl)
+        assertEquals(1, snap.changes.size)
+        assertEquals("index.html", snap.changes[0].relativePath)
+
+        val commitRes = backend.commit("Clone user/renamed (master)", "Tester")
+        assertTrue("Expected fallback commit to succeed: ${commitRes.exceptionOrNull()}", commitRes.isSuccess)
+        assertTrue(backend.loadSnapshot().changes.isEmpty())
+    }
 }

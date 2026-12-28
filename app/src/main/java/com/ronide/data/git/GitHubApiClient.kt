@@ -1144,8 +1144,8 @@ class GitHubApiClient {
         private val ANSI_REGEX = Regex("""\u001B\[[;?\d]*[ -/]*[@-~]""")
 
         fun parseOwnerRepo(remoteUrl: String): Pair<String, String>? {
-            val cleaned = remoteUrl.trim().removeSuffix(".git").removeSuffix("/")
-            val match = Regex("""github\.com[/:]([^/]+)/([^/]+)""").find(cleaned) ?: return null
+            val cleaned = remoteUrl.trim().removeSuffix("/").removeSuffix(".git").removeSuffix("/")
+            val match = Regex("""github\.com[/:]([^/]+)/([^/]+)""", RegexOption.IGNORE_CASE).find(cleaned) ?: return null
             return match.groupValues[1] to match.groupValues[2]
         }
     }

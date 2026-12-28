@@ -53,29 +53,33 @@ internal class RealGitBackend(
     fun isInitialized(): Boolean = store.isValidRepo()
 
     fun initRepo(remoteUrl: String = "", defaultBranch: String = "main") {
+        val trimmedRemote = remoteUrl.trim()
+        val cleanBranch = defaultBranch.trim().ifBlank { "main" }
         val cli = resolveGitBinary()
         if (cli != null) {
-            val res = runGit(cli, listOf("init", "-b", defaultBranch))
+            val res = runGit(cli, listOf("init", "-b", cleanBranch))
             if (!res.ok) {
-                runGit(cli, listOf("init"))
-                runGit(cli, listOf("symbolic-ref", "HEAD", "refs/heads/$defaultBranch"))
+                val initFallback = runGit(cli, listOf("init"))
+                if (initFallback.ok) {
+                    runGit(cli, listOf("symbolic-ref", "HEAD", "refs/heads/$cleanBranch"))
+                }
             }
-            if (remoteUrl.isNotBlank()) {
-                runGit(cli, listOf("remote", "add", "origin", remoteUrl.trim()))
-            }
-        } else {
-            store.initRepo(defaultBranch)
-            if (remoteUrl.isNotBlank()) {
-                store.writeRemoteOriginUrl(remoteUrl.trim())
-            }
+        }
+        // Guarantee a valid .git/ repository (HEAD + objects + config) even if Termux git CLI failed or is absent
+        if (!store.isValidRepo()) {
+            store.initRepo(cleanBranch)
+        }
+        if (trimmedRemote.isNotEmpty()) {
+            setRemoteUrl(trimmedRemote)
         }
     }
 
     fun setRemoteUrl(remoteUrl: String) {
         val trimmed = remoteUrl.trim()
         val cli = resolveGitBinary()
+        var handledByCli = false
         if (cli != null && store.isValidRepo()) {
-            if (trimmed.isEmpty()) {
+            val res = if (trimmed.isEmpty()) {
                 runGit(cli, listOf("remote", "remove", "origin"))
             } else {
                 val hasOrigin = runGit(cli, listOf("remote", "get-url", "origin")).ok
@@ -85,7 +89,13 @@ internal class RealGitBackend(
                     runGit(cli, listOf("remote", "add", "origin", trimmed))
                 }
             }
-        } else {
+            val currentOrigin = store.readRemoteOriginUrl()
+            handledByCli = res.ok && (
+                (trimmed.isEmpty() && currentOrigin.isEmpty()) ||
+                    (trimmed.isNotEmpty() && currentOrigin == trimmed)
+                )
+        }
+        if (!handledByCli) {
             store.writeRemoteOriginUrl(trimmed)
         }
     }
@@ -101,13 +111,18 @@ internal class RealGitBackend(
     }
 
     private fun loadSnapshotViaCli(cli: File): RealRepoSnapshot {
+        val statusRes = runGit(cli, listOf("status", "--porcelain=v1", "-z", "-uall"))
+        if (!statusRes.ok) {
+            error("git status failed (${statusRes.exitCode}): ${statusRes.stderr}")
+        }
+
         val branchRes = runGit(cli, listOf("symbolic-ref", "--short", "-q", "HEAD"))
         val headShaRes = runGit(cli, listOf("rev-parse", "HEAD"))
         val headSha = if (headShaRes.ok) headShaRes.stdout.trim() else ""
         val branch = when {
             branchRes.ok && branchRes.stdout.isNotBlank() -> branchRes.stdout.trim()
             headSha.length >= 7 -> "HEAD@${headSha.take(7)}"
-            else -> "main"
+            else -> store.readCurrentBranch()
         }
 
         val branchesRes = runGit(cli, listOf("branch", "--format=%(refname:short)"))
@@ -116,11 +131,10 @@ internal class RealGitBackend(
         } else emptyList()
 
         val remoteRes = runGit(cli, listOf("config", "--get", "remote.origin.url"))
-        val remoteUrl = if (remoteRes.ok) remoteRes.stdout.trim() else store.readRemoteOriginUrl()
+        val remoteUrl = if (remoteRes.ok && remoteRes.stdout.isNotBlank()) remoteRes.stdout.trim() else store.readRemoteOriginUrl()
 
         // Use -z for exact paths with spaces/unicode, -uall to list every untracked file individually
-        val statusRes = runGit(cli, listOf("status", "--porcelain=v1", "-z", "-uall"))
-        val changes = if (statusRes.ok) parsePorcelainZChanges(cli, statusRes.stdout, headSha.isNotEmpty()) else emptyList()
+        val changes = parsePorcelainZChanges(cli, statusRes.stdout, headSha.isNotEmpty())
 
         val logRes = runGit(cli, listOf("log", "-n", "60", "--format=%h\u001F%s\u001F%an\u001F%at\u001F%P"))
         val commits = if (logRes.ok) {
@@ -409,27 +423,36 @@ internal class RealGitBackend(
 
         val cli = resolveGitBinary()
         if (cli != null) {
-            val snap = loadSnapshotViaCli(cli)
-            if (snap.changes.isEmpty()) {
-                return Result.failure(IllegalStateException("No changes to commit"))
+            val snap = runCatching { loadSnapshotViaCli(cli) }.getOrNull()
+            if (snap != null) {
+                if (snap.changes.isEmpty()) {
+                    return Result.failure(IllegalStateException("No changes to commit"))
+                }
+                val hasStaged = snap.changes.any { it.isStaged }
+                var cliAddOk = true
+                if (!hasStaged) {
+                    val addRes = runGit(cli, listOf("add", "-A"))
+                    cliAddOk = addRes.ok
+                    if (!cliAddOk && !isCliExecFailure(addRes)) {
+                        return Result.failure(IllegalStateException(addRes.stderr.ifBlank { "git add failed" }))
+                    }
+                }
+                if (cliAddOk) {
+                    val env = mapOf(
+                        "GIT_AUTHOR_NAME" to cleanName,
+                        "GIT_AUTHOR_EMAIL" to cleanEmail,
+                        "GIT_COMMITTER_NAME" to cleanName,
+                        "GIT_COMMITTER_EMAIL" to cleanEmail
+                    )
+                    val commitRes = runGit(cli, listOf("commit", "-m", cleanMsg), extraEnv = env)
+                    if (commitRes.ok) {
+                        val newSha = runGit(cli, listOf("rev-parse", "HEAD")).stdout.trim()
+                        return Result.success(newSha)
+                    } else if (!isCliExecFailure(commitRes)) {
+                        return Result.failure(IllegalStateException(commitRes.stderr.ifBlank { commitRes.stdout }.ifBlank { "git commit failed" }))
+                    }
+                }
             }
-            val hasStaged = snap.changes.any { it.isStaged }
-            if (!hasStaged) {
-                val addRes = runGit(cli, listOf("add", "-A"))
-                if (!addRes.ok) return Result.failure(IllegalStateException(addRes.stderr.ifBlank { "git add failed" }))
-            }
-            val env = mapOf(
-                "GIT_AUTHOR_NAME" to cleanName,
-                "GIT_AUTHOR_EMAIL" to cleanEmail,
-                "GIT_COMMITTER_NAME" to cleanName,
-                "GIT_COMMITTER_EMAIL" to cleanEmail
-            )
-            val commitRes = runGit(cli, listOf("commit", "-m", cleanMsg), extraEnv = env)
-            if (!commitRes.ok) {
-                return Result.failure(IllegalStateException(commitRes.stderr.ifBlank { commitRes.stdout }.ifBlank { "git commit failed" }))
-            }
-            val newSha = runGit(cli, listOf("rev-parse", "HEAD")).stdout.trim()
-            return Result.success(newSha)
         }
 
         // Pure-Kotlin real Git commit writing genuine blob/tree/commit objects, ref, reflog & DIRC v2 index
@@ -870,6 +893,15 @@ internal class RealGitBackend(
     ): CmdResult {
         val (code, outBytes, errText) = runGitBytes(gitBin, args, extraEnv, maxBytes)
         return CmdResult(code, String(outBytes, Charsets.UTF_8), errText)
+    }
+
+    private fun isCliExecFailure(res: CmdResult): Boolean {
+        if (res.exitCode == -1) return true
+        val err = res.stderr.lowercase()
+        return err.contains("cannot link executable") ||
+            err.contains("library") && err.contains("not found") ||
+            err.contains("permission denied") ||
+            err.contains("no such file or directory")
     }
 
     private fun readCapped(stream: java.io.InputStream, maxBytes: Int): ByteArray {
