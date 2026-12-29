@@ -750,48 +750,97 @@ class GitEngine(
             val branch = state.currentBranch
 
             val repoBackend = backend(projectId)
+
+            if (!force && state.lastSyncedRemoteSha.isNotBlank()) {
+                onProgress(0.08f, "Checking remote branch '$branch'...")
+                val remoteHeadNow = apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
+                if (remoteHeadNow.isNotBlank() && !remoteHeadNow.equals(state.lastSyncedRemoteSha, ignoreCase = true)) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "Pull required first: remote '$branch' has new commits (${remoteHeadNow.take(7)}). Please Pull before pushing."
+                        )
+                    )
+                }
+            }
+
             val allWorkingPaths = fileRepo.listAllRelativeFiles(projectId)
-                .filter { isTextTrackedFile(projectId, it) }
+                .filter { rel ->
+                    val f = fileRepo.resolveProjectFile(projectId, rel)
+                    f != null && f.isFile && f.length() <= MAX_PUSH_BINARY_BYTES
+                }
             val workingSet = allWorkingPaths.toSet()
+
+            fun collectWorkingEntries(paths: Iterable<String>): Pair<Map<String, String>, Map<String, ByteArray>> {
+                val texts = linkedMapOf<String, String>()
+                val binaries = linkedMapOf<String, ByteArray>()
+                for (path in paths) {
+                    val diskFile = fileRepo.resolveProjectFile(projectId, path) ?: continue
+                    if (!diskFile.isFile || diskFile.length() > MAX_PUSH_BINARY_BYTES) continue
+                    val rawBytes = runCatching { diskFile.readBytes() }.getOrNull() ?: continue
+                    val isBin = isLikelyBinary(path) ||
+                        diskFile.length() > MAX_TRACKED_TEXT_BYTES ||
+                        repoBackend.store.isBinaryBytes(rawBytes)
+                    if (isBin) {
+                        binaries[path] = rawBytes
+                    } else {
+                        texts[path] = rawBytes.toString(Charsets.UTF_8)
+                    }
+                }
+                return texts to binaries
+            }
 
             val lastPushedHash = readLastPushedCommitHash(projectId)
             val canUseIncremental = !force && lastPushedHash.isNotBlank() && state.lastSyncedRemoteSha.isNotBlank()
-            val filesToUpload: Map<String, String>
+            val textFilesToUpload: Map<String, String>
+            val binaryFilesToUpload: Map<String, ByteArray>
             val deletedPaths: Set<String>
             val useBaseTree: Boolean
 
             if (canUseIncremental) {
                 val baseTree = repoBackend.store.flattenCommitTree(repoBackend.findCommitShaByPrefix(lastPushedHash))
                 if (baseTree.isNotEmpty()) {
-                    val changed = linkedMapOf<String, String>()
+                    val changedPaths = mutableListOf<String>()
                     for (path in allWorkingPaths) {
                         val diskFile = fileRepo.resolveProjectFile(projectId, path) ?: continue
                         val baseEntry = baseTree[path]
                         val diskSha = runCatching { repoBackend.store.computeFileBlobSha(diskFile) }.getOrNull()
                         if (baseEntry == null || diskSha == null || !diskSha.equals(baseEntry.second, ignoreCase = true)) {
-                            changed[path] = fileRepo.readFile(projectId, path)
+                            changedPaths.add(path)
                         }
                     }
-                    val removed = baseTree.keys.filter { it !in workingSet && !isLikelyBinary(it) }.toSet()
-                    if (changed.isEmpty() && removed.isEmpty() && state.aheadCount == 0 && state.changes.isEmpty()) {
+                    val removed = baseTree.keys.filter { it !in workingSet }.toSet()
+                    if (changedPaths.isEmpty() && removed.isEmpty() && state.aheadCount == 0 && state.changes.isEmpty()) {
                         return@withContext Result.failure(IllegalStateException("Nothing to push — branch '$branch' is already up to date."))
                     }
-                    filesToUpload = if (changed.isNotEmpty() || removed.isNotEmpty()) changed
-                    else allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
-                    deletedPaths = removed
-                    useBaseTree = changed.isNotEmpty() || removed.isNotEmpty()
+                    if (changedPaths.isNotEmpty() || removed.isNotEmpty()) {
+                        val (texts, bins) = collectWorkingEntries(changedPaths)
+                        textFilesToUpload = texts
+                        binaryFilesToUpload = bins
+                        deletedPaths = removed
+                        useBaseTree = true
+                    } else {
+                        val (texts, bins) = collectWorkingEntries(allWorkingPaths)
+                        textFilesToUpload = texts
+                        binaryFilesToUpload = bins
+                        deletedPaths = emptySet()
+                        useBaseTree = false
+                    }
                 } else {
-                    filesToUpload = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
+                    val (texts, bins) = collectWorkingEntries(allWorkingPaths)
+                    textFilesToUpload = texts
+                    binaryFilesToUpload = bins
                     deletedPaths = emptySet()
                     useBaseTree = false
                 }
             } else {
-                filesToUpload = allWorkingPaths.associateWith { fileRepo.readFile(projectId, it) }
+                val (texts, bins) = collectWorkingEntries(allWorkingPaths)
+                textFilesToUpload = texts
+                binaryFilesToUpload = bins
                 deletedPaths = emptySet()
                 useBaseTree = false
             }
 
-            val pushCount = filesToUpload.size + deletedPaths.size
+            val pushCount = textFilesToUpload.size + binaryFilesToUpload.size + deletedPaths.size
             val effectiveMessage = commitMessage.trim().ifBlank {
                 state.commits.firstOrNull { it.branch == branch }?.message
                     ?: if (force) "Force push from RonIDE" else "Push from RonIDE"
@@ -801,13 +850,14 @@ class GitEngine(
                 owner = owner,
                 repo = repo,
                 branch = branch,
-                files = filesToUpload,
+                files = textFilesToUpload,
                 commitMessage = effectiveMessage,
                 expectedParentSha = state.lastSyncedRemoteSha,
                 force = force,
                 token = token,
                 deletedPaths = deletedPaths,
                 useBaseTree = useBaseTree,
+                binaryFiles = binaryFilesToUpload,
                 onProgress = onProgress
             )
             pushResult.map { newSha ->
@@ -819,7 +869,8 @@ class GitEngine(
                     saveLastSyncedState(projectId, newSha, currentHeadCommitHash(projectId))
                 }
                 val prefix = if (force) "Force pushed" else "Pushed"
-                "$prefix $pushCount change(s) to $owner/$repo ($branch @ ${newSha.take(7)})"
+                val binaryNote = if (binaryFilesToUpload.isNotEmpty()) " (${binaryFilesToUpload.size} binary)" else ""
+                "$prefix $pushCount change(s)$binaryNote to $owner/$repo ($branch @ ${newSha.take(7)})"
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -1062,6 +1113,7 @@ class GitEngine(
 
     companion object {
         private const val MAX_TRACKED_TEXT_BYTES = 512_000L
+        private const val MAX_PUSH_BINARY_BYTES = 25_000_000L
 
         /**
          * Extracts all files (source + binary, no file-count limit) from a GitHub zipball archive

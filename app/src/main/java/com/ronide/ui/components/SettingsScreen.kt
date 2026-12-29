@@ -319,6 +319,11 @@ fun SettingsScreen(
                     settings.showAutocomplete
                 ) { v -> onUpdateSettings { it.copy(showAutocomplete = v) } }
                 SettingToggleRow(
+                    "Auto-Save Always",
+                    "Automatically save open files shortly after every edit",
+                    settings.autoSaveAlways
+                ) { v -> onUpdateSettings { it.copy(autoSaveAlways = v) } }
+                SettingToggleRow(
                     "Auto-Save Before Preview",
                     "Save dirty tabs when tapping Run",
                     settings.autoSaveOnPreview

@@ -281,6 +281,8 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     private var completionsJob: Job? = null
     private var globalSearchJob: Job? = null
     private var activeCloneJob: Job? = null
+    private var autoSaveJob: Job? = null
+    private val lastAutoHistoryByPath = mutableMapOf<String, Long>()
     private var lastUndoSnapshotMs: Long = 0L
     private var consoleIdSeq = 1L
 
@@ -802,6 +804,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
         if (textChanged) {
             scheduleDiagnostics(adjustedValue.text, active.language)
+            scheduleAutoSave()
         }
 
         if (state.settings.showAutocomplete && adjustedValue.selection.collapsed && currentToken.isNotEmpty()) {
@@ -952,6 +955,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(openTabs = state.openTabs.map { if (it.relativePath == active.relativePath) updated else it })
         }
         scheduleDiagnostics(previous.text, active.language)
+        scheduleAutoSave()
     }
 
     fun redo() {
@@ -967,6 +971,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(openTabs = state.openTabs.map { if (it.relativePath == active.relativePath) updated else it })
         }
         scheduleDiagnostics(nextVal.text, active.language)
+        scheduleAutoSave()
     }
 
     fun formatActiveFile() {
@@ -1008,14 +1013,19 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _uiState.value.activeProject?.id ?: return
         val active = _uiState.value.activeTab ?: return
         if (active.isBinary) return
+        autoSaveJob?.cancel()
         viewModelScope.launch {
-            fileRepository.writeFile(projectId, active.relativePath, active.content.text)
-            val revs = localHistoryStore.recordSnapshot(projectId, active.relativePath, active.content.text, "Manual Save")
+            val writtenText = active.content.text
+            fileRepository.writeFile(projectId, active.relativePath, writtenText)
+            val revs = localHistoryStore.recordSnapshot(projectId, active.relativePath, writtenText, "Manual Save")
+            lastAutoHistoryByPath[active.relativePath] = System.currentTimeMillis()
             _uiState.update { state ->
                 state.copy(
                     localRevisions = revs,
                     openTabs = state.openTabs.map {
-                        if (it.relativePath == active.relativePath) it.copy(savedContent = it.content.text) else it
+                        if (it.relativePath == active.relativePath && it.content.text == writtenText) {
+                            it.copy(savedContent = writtenText)
+                        } else it
                     }
                 )
             }
@@ -1025,18 +1035,29 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun saveAllOpenTabs() {
+        autoSaveJob?.cancel()
         val projectId = _uiState.value.activeProject?.id ?: return
-        val dirtyTabs = _uiState.value.openTabs.filter { it.isDirty }
+        val dirtyTabs = _uiState.value.openTabs.filter { it.isDirty && !it.isBinary }
         if (dirtyTabs.isEmpty()) return
         var latestRevs = _uiState.value.localRevisions
+        val savedMap = mutableMapOf<String, String>()
+        val now = System.currentTimeMillis()
         dirtyTabs.forEach { tab ->
-            fileRepository.writeFile(projectId, tab.relativePath, tab.content.text)
-            latestRevs = localHistoryStore.recordSnapshot(projectId, tab.relativePath, tab.content.text, "Auto-Save")
+            val text = tab.content.text
+            fileRepository.writeFile(projectId, tab.relativePath, text)
+            latestRevs = localHistoryStore.recordSnapshot(projectId, tab.relativePath, text, "Auto-Save")
+            savedMap[tab.relativePath] = text
+            lastAutoHistoryByPath[tab.relativePath] = now
         }
         _uiState.update { state ->
             state.copy(
                 localRevisions = latestRevs,
-                openTabs = state.openTabs.map { it.copy(savedContent = it.content.text) }
+                openTabs = state.openTabs.map { tab ->
+                    val written = savedMap[tab.relativePath]
+                    if (written != null && tab.content.text == written) {
+                        tab.copy(savedContent = written)
+                    } else tab
+                }
             )
         }
         refreshTreeAndGit()
@@ -1629,7 +1650,12 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             val gitState = gitEngine.loadRepoState(projectId)
             val statusMap = gitState.changes.associate { it.relativePath to it.status }
             val tree = fileRepository.buildFileTree(projectId, statusMap)
-            _uiState.update { it.copy(gitState = gitState, fileTree = tree) }
+            _uiState.update { state ->
+                state.copy(
+                    gitState = mergeRemoteSyncState(gitState, state.gitState),
+                    fileTree = tree
+                )
+            }
             refreshGitPanelRemoteData()
         }
     }
@@ -1658,14 +1684,35 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             if (parsed == null) return@launch
             val (owner, repo) = parsed
             _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true, errorMessage = null)) }
+            val currentBranch = gitState.currentBranch
             val branchesJob = launch {
                 gitHubApi.listRemoteBranches(owner, repo, token).onSuccess { branches ->
                     _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(remoteBranches = branches)) }
                 }
             }
+            val remoteHeadJob = launch {
+                val remoteSha = gitHubApi.fetchBranchHeadSha(owner, repo, currentBranch, token).orEmpty()
+                if (remoteSha.isNotBlank()) {
+                    _uiState.update { state ->
+                        val cur = state.gitState
+                        if (cur.remoteUrl != gitState.remoteUrl || cur.currentBranch != currentBranch) {
+                            return@update state
+                        }
+                        val needsPull = cur.lastSyncedRemoteSha.isNotBlank() &&
+                            !remoteSha.equals(cur.lastSyncedRemoteSha, ignoreCase = true)
+                        state.copy(
+                            gitState = cur.copy(
+                                remoteHeadSha = remoteSha,
+                                pullRequired = needsPull
+                            )
+                        )
+                    }
+                }
+            }
             val commitsJob = launch { loadRemoteCommitsInternal(owner, repo, branch, token, page = 1, append = false) }
             val workflowsJob = launch { loadWorkflowsAndRunsInternal(owner, repo, token) }
             branchesJob.join()
+            remoteHeadJob.join()
             commitsJob.join()
             workflowsJob.join()
             _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
@@ -1720,7 +1767,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _uiState.value.activeProject?.id ?: return
         viewModelScope.launch {
             val gitState = gitEngine.toggleStage(projectId, relativePath)
-            _uiState.update { it.copy(gitState = gitState) }
+            _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
         }
     }
 
@@ -1728,7 +1775,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _uiState.value.activeProject?.id ?: return
         viewModelScope.launch {
             val gitState = gitEngine.stageAll(projectId, stage)
-            _uiState.update { it.copy(gitState = gitState) }
+            _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
         }
     }
 
@@ -1741,7 +1788,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             }
             val gitState = gitEngine.discardChange(projectId, change)
             reloadOpenTabsFromDisk()
-            _uiState.update { it.copy(gitState = gitState, overlay = WorkspaceOverlay.None) }
+            _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState), overlay = WorkspaceOverlay.None) }
             refreshTreeAndGit()
             showToast("Discarded changes in ${change.relativePath}")
         }
@@ -1754,7 +1801,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             saveAllOpenTabs()
             gitEngine.commit(projectId, message, author)
                 .onSuccess { gitState ->
-                    _uiState.update { it.copy(gitState = gitState) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
                     refreshTreeAndGit()
                     showToast("Committed to ${gitState.currentBranch}")
                 }
@@ -1778,7 +1825,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             gitEngine.revertCommit(projectId, commit, author)
                 .onSuccess { gitState ->
                     reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState, overlay = WorkspaceOverlay.None) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState), overlay = WorkspaceOverlay.None) }
                     refreshTreeAndGit()
                     showToast("Reverted commit ${commit.hash}")
                 }
@@ -1793,7 +1840,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             gitEngine.resetToCommit(projectId, commitHash, hard)
                 .onSuccess { gitState ->
                     if (hard) reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState, overlay = WorkspaceOverlay.None) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState), overlay = WorkspaceOverlay.None) }
                     refreshTreeAndGit()
                     showToast(if (hard) "Hard reset to $commitHash" else "Soft reset to $commitHash")
                 }
@@ -1808,7 +1855,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             gitEngine.stashSave(projectId, message)
                 .onSuccess { gitState ->
                     reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
                     refreshTreeAndGit()
                     showToast("Stashed working changes")
                 }
@@ -1822,7 +1869,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             gitEngine.stashPop(projectId, stashId)
                 .onSuccess { gitState ->
                     reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
                     refreshTreeAndGit()
                     showToast("Applied & popped stash")
                 }
@@ -1834,7 +1881,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _uiState.value.activeProject?.id ?: return
         viewModelScope.launch {
             val gitState = gitEngine.stashDrop(projectId, stashId)
-            _uiState.update { it.copy(gitState = gitState) }
+            _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
             showToast("Dropped stash")
         }
     }
@@ -1860,6 +1907,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     reloadOpenTabsFromDisk()
                     _uiState.update { it.copy(gitState = gitState) }
                     refreshTreeAndGit()
+                    refreshGitPanelRemoteData()
                     showToast("Checked out '$branchName'")
                 }
                 .onFailure { showToast(it.message ?: "Checkout failed") }
@@ -1874,7 +1922,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             gitEngine.mergeBranch(projectId, sourceBranch, author)
                 .onSuccess { gitState ->
                     reloadOpenTabsFromDisk()
-                    _uiState.update { it.copy(gitState = gitState) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
                     refreshTreeAndGit()
                     showToast("Merged '$sourceBranch' into ${gitState.currentBranch}")
                 }
@@ -1887,7 +1935,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             gitEngine.deleteBranch(projectId, branchName)
                 .onSuccess { gitState ->
-                    _uiState.update { it.copy(gitState = gitState) }
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState)) }
                     refreshTreeAndGit()
                     showToast("Deleted branch '$branchName'")
                 }
@@ -2173,7 +2221,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                             gitState = gitState.copy(
                                 isSyncing = false,
                                 syncProgress = null,
-                                syncStatusText = ""
+                                syncStatusText = "",
+                                remoteHeadSha = gitState.lastSyncedRemoteSha,
+                                pullRequired = false
                             )
                         )
                     }
@@ -2197,6 +2247,10 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun gitPushRemote(commitMessage: String = "Push from RonIDE", force: Boolean = false) {
         val projectId = _uiState.value.activeProject?.id ?: return
+        if (!force && _uiState.value.gitState.pullRequired) {
+            showToast("Pull required first: remote has new commits")
+            return
+        }
         val token = effectiveGitHubToken()
         viewModelScope.launch {
             saveAllOpenTabs()
@@ -2234,23 +2288,29 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                                 isSyncing = false,
                                 syncProgress = null,
                                 syncStatusText = "",
-                                lastSyncMessage = msg
+                                lastSyncMessage = msg,
+                                remoteHeadSha = refreshed.lastSyncedRemoteSha,
+                                pullRequired = false
                             )
                         )
                     }
                     showToast(msg)
                 }
                 .onFailure { err ->
+                    val msg = err.message ?: "Push failed"
+                    val needsPull = msg.contains("pull required", ignoreCase = true) ||
+                        msg.contains("non-fast-forward", ignoreCase = true)
                     _uiState.update {
                         it.copy(
                             gitState = it.gitState.copy(
                                 isSyncing = false,
                                 syncProgress = null,
-                                syncStatusText = ""
+                                syncStatusText = "",
+                                pullRequired = if (needsPull) true else it.gitState.pullRequired
                             )
                         )
                     }
-                    showToast(err.message ?: "Push failed")
+                    showToast(msg)
                 }
         }
     }
@@ -3459,6 +3519,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDiagnostics(value.text, active.language)
+        scheduleAutoSave()
     }
 
     private fun selectRangeInActiveTab(range: TextRange) {
@@ -3508,6 +3569,63 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun mergeRemoteSyncState(fresh: GitRepoState, previous: GitRepoState): GitRepoState {
+        if (fresh.remoteUrl.isBlank() || fresh.remoteUrl != previous.remoteUrl || fresh.currentBranch != previous.currentBranch) {
+            return fresh
+        }
+        val remoteSha = previous.remoteHeadSha
+        val pullReq = when {
+            remoteSha.isNotBlank() && fresh.lastSyncedRemoteSha.isNotBlank() ->
+                !remoteSha.equals(fresh.lastSyncedRemoteSha, ignoreCase = true)
+            else -> previous.pullRequired
+        }
+        return fresh.copy(remoteHeadSha = remoteSha, pullRequired = pullReq)
+    }
+
+    private fun scheduleAutoSave() {
+        if (!_uiState.value.settings.autoSaveAlways) return
+        autoSaveJob?.cancel()
+        autoSaveJob = viewModelScope.launch {
+            delay(900L)
+            if (!_uiState.value.settings.autoSaveAlways) return@launch
+            val projectId = _uiState.value.activeProject?.id ?: return@launch
+            val dirtyTabs = _uiState.value.openTabs.filter { it.isDirty && !it.isBinary }
+            if (dirtyTabs.isEmpty()) return@launch
+            val savedMap = mutableMapOf<String, String>()
+            var latestRevs = _uiState.value.localRevisions
+            var revsUpdated = false
+            val now = System.currentTimeMillis()
+            withContext(Dispatchers.IO) {
+                for (tab in dirtyTabs) {
+                    val text = tab.content.text
+                    fileRepository.writeFile(projectId, tab.relativePath, text)
+                    savedMap[tab.relativePath] = text
+                    val lastHist = lastAutoHistoryByPath[tab.relativePath] ?: 0L
+                    if (now - lastHist >= 30_000L) {
+                        latestRevs = localHistoryStore.recordSnapshot(projectId, tab.relativePath, text, "Auto-Save")
+                        lastAutoHistoryByPath[tab.relativePath] = now
+                        revsUpdated = true
+                    }
+                }
+            }
+            if (savedMap.isNotEmpty()) {
+                _uiState.update { state ->
+                    if (state.activeProject?.id != projectId) return@update state
+                    state.copy(
+                        localRevisions = if (revsUpdated) latestRevs else state.localRevisions,
+                        openTabs = state.openTabs.map { tab ->
+                            val written = savedMap[tab.relativePath]
+                            if (written != null && tab.content.text == written) {
+                                tab.copy(savedContent = written)
+                            } else tab
+                        }
+                    )
+                }
+                refreshTreeAndGit()
+            }
+        }
+    }
+
     private suspend fun refreshTreeAndGit() {
         val projectId = _uiState.value.activeProject?.id ?: return
         val gitState = gitEngine.loadRepoState(projectId)
@@ -3519,7 +3637,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                 projects = projects,
                 activeProject = projects.firstOrNull { it.id == projectId } ?: state.activeProject,
                 fileTree = tree,
-                gitState = gitState
+                gitState = mergeRemoteSyncState(gitState, state.gitState)
             )
         }
     }

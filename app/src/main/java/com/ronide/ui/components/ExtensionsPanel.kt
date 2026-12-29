@@ -293,7 +293,7 @@ fun ExtensionsPanel(
 
         Spacer(Modifier.height(6.dp))
 
-        // 4-Section Segmented Bar: Installed | Languages | Extensions | Libs
+        // 4-Section Segmented Bar: Languages | Extensions | Libs | Installed
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -305,14 +305,6 @@ fun ExtensionsPanel(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            CatalogSegmentTab(
-                tab = PackageSectionTab.INSTALLED,
-                icon = Icons.Rounded.CheckCircle,
-                count = counts[6],
-                selected = selectedTab == PackageSectionTab.INSTALLED,
-                accentColor = palette.runGreen,
-                onClick = { selectedTab = PackageSectionTab.INSTALLED }
-            )
             CatalogSegmentTab(
                 tab = PackageSectionTab.LANGUAGES,
                 icon = Icons.Rounded.Code,
@@ -336,6 +328,14 @@ fun ExtensionsPanel(
                 selected = selectedTab == PackageSectionTab.LIBS,
                 accentColor = palette.accent,
                 onClick = { selectedTab = PackageSectionTab.LIBS }
+            )
+            CatalogSegmentTab(
+                tab = PackageSectionTab.INSTALLED,
+                icon = Icons.Rounded.CheckCircle,
+                count = counts[6],
+                selected = selectedTab == PackageSectionTab.INSTALLED,
+                accentColor = palette.runGreen,
+                onClick = { selectedTab = PackageSectionTab.INSTALLED }
             )
         }
 

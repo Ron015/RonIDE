@@ -51,6 +51,7 @@ class SettingsRepository(private val context: Context) {
         val PINCH_TO_ZOOM = booleanPreferencesKey("pinch_to_zoom")
         val EXTRA_KEYBOARD = booleanPreferencesKey("extra_keyboard")
         val AUTOCOMPLETE = booleanPreferencesKey("autocomplete")
+        val AUTO_SAVE_ALWAYS = booleanPreferencesKey("auto_save_always")
         val AUTO_SAVE_PREVIEW = booleanPreferencesKey("auto_save_preview")
         val AUTO_SAVE_BACKGROUND = booleanPreferencesKey("auto_save_background")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
@@ -90,6 +91,7 @@ class SettingsRepository(private val context: Context) {
         pinchToZoom = prefs[Keys.PINCH_TO_ZOOM] ?: true,
         showExtraKeyboard = prefs[Keys.EXTRA_KEYBOARD] ?: true,
         showAutocomplete = prefs[Keys.AUTOCOMPLETE] ?: true,
+        autoSaveAlways = prefs[Keys.AUTO_SAVE_ALWAYS] ?: true,
         autoSaveOnPreview = prefs[Keys.AUTO_SAVE_PREVIEW] ?: true,
         autoSaveOnBackground = prefs[Keys.AUTO_SAVE_BACKGROUND] ?: true,
         keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: false,
@@ -214,6 +216,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PINCH_TO_ZOOM] = updated.pinchToZoom
             prefs[Keys.EXTRA_KEYBOARD] = updated.showExtraKeyboard
             prefs[Keys.AUTOCOMPLETE] = updated.showAutocomplete
+            prefs[Keys.AUTO_SAVE_ALWAYS] = updated.autoSaveAlways
             prefs[Keys.AUTO_SAVE_PREVIEW] = updated.autoSaveOnPreview
             prefs[Keys.AUTO_SAVE_BACKGROUND] = updated.autoSaveOnBackground
             prefs[Keys.KEEP_SCREEN_ON] = updated.keepScreenOn

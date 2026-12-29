@@ -331,7 +331,8 @@ class GitHubApiClient {
 
     /**
      * Atomic Git Data API push.
-     * Supports normal fast-forward-checked push (force = false) and Force Push (force = true).
+     * Supports text files, binary files (uploaded via base64 blobs), deletions,
+     * normal fast-forward-checked push (force = false), and Force Push (force = true).
      */
     suspend fun pushTreeAtomic(
         owner: String,
@@ -344,10 +345,11 @@ class GitHubApiClient {
         token: String,
         deletedPaths: Set<String> = emptySet(),
         useBaseTree: Boolean = false,
+        binaryFiles: Map<String, ByteArray> = emptyMap(),
         onProgress: (Float?, String) -> Unit = { _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
         if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("Select a GitHub account with repo permissions to push"))
-        if (files.isEmpty() && deletedPaths.isEmpty()) {
+        if (files.isEmpty() && binaryFiles.isEmpty() && deletedPaths.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("No files to push"))
         }
 
@@ -368,9 +370,13 @@ class GitHubApiClient {
                 if (defaultSha == null) {
                     // Empty repo: bootstrap first file via Contents API so Git Data API refs exist
                     onProgress(0.25f, "Initializing empty repository...")
-                    val firstEntry = files.entries.firstOrNull()
+                    val firstText = files.entries.firstOrNull()
+                    val firstBin = if (firstText == null) binaryFiles.entries.firstOrNull() else null
+                    val bootstrapPath = firstText?.key ?: firstBin?.key
                         ?: error("Cannot initialize an empty repository with only deletions")
-                    val encoded = Base64.encodeToString(firstEntry.value.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    val bootstrapBytes = firstText?.value?.toByteArray(Charsets.UTF_8) ?: firstBin!!.value
+                    val encoded = Base64.encodeToString(bootstrapBytes, Base64.NO_WRAP)
+                    val encodedPath = encodeContentsPath(bootstrapPath)
                     val initBody = JSONObject().apply {
                         put("message", commitMessage.ifBlank { "Initial commit from RonIDE" })
                         put("content", encoded)
@@ -378,24 +384,26 @@ class GitHubApiClient {
                     }
                     val initRes = execute(
                         "PUT",
-                        "https://api.github.com/repos/$owner/$repo/contents/${firstEntry.key}",
+                        "https://api.github.com/repos/$owner/$repo/contents/$encodedPath",
                         token,
                         initBody.toString()
                     )
                     if (!initRes.isSuccess) error(initRes.errorMessage("Failed to initialize empty repository"))
-                    if (files.size == 1) {
+                    if (files.size + binaryFiles.size == 1) {
                         val newSha = JSONObject(initRes.body).optJSONObject("commit")?.optString("sha", "") ?: ""
                         onProgress(1f, "Push complete")
                         return@runCatching newSha
                     }
                     val bootstrapSha = fetchBranchHeadSha(owner, repo, branch, token)
                         ?: error("Initialized repo but could not read branch HEAD")
+                    val remainingBinary = if (firstBin != null) binaryFiles - firstBin.key else binaryFiles
                     return@runCatching createCommitAndUpdateRef(
                         owner = owner,
                         repo = repo,
                         branch = branch,
                         encodedBranch = encodedBranch,
                         files = files,
+                        binaryFiles = remainingBinary,
                         deletedPaths = emptySet(),
                         baseTreeSha = null,
                         commitMessage = commitMessage,
@@ -414,6 +422,7 @@ class GitHubApiClient {
                     branch = branch,
                     encodedBranch = encodedBranch,
                     files = files,
+                    binaryFiles = binaryFiles,
                     deletedPaths = if (baseTreeSha != null) deletedPaths else emptySet(),
                     baseTreeSha = baseTreeSha,
                     commitMessage = commitMessage,
@@ -443,6 +452,7 @@ class GitHubApiClient {
                 branch = branch,
                 encodedBranch = encodedBranch,
                 files = files,
+                binaryFiles = binaryFiles,
                 deletedPaths = if (baseTreeSha != null) deletedPaths else emptySet(),
                 baseTreeSha = baseTreeSha,
                 commitMessage = commitMessage,
@@ -454,6 +464,11 @@ class GitHubApiClient {
             )
         }
     }
+
+    private fun encodeContentsPath(path: String): String =
+        path.split('/').joinToString("/") { segment ->
+            URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+        }
 
     private fun fetchCommitTreeSha(owner: String, repo: String, commitSha: String, token: String): String? {
         val res = execute("GET", "https://api.github.com/repos/$owner/$repo/git/commits/$commitSha", token)
@@ -469,6 +484,7 @@ class GitHubApiClient {
         branch: String,
         encodedBranch: String,
         files: Map<String, String>,
+        binaryFiles: Map<String, ByteArray>,
         deletedPaths: Set<String>,
         baseTreeSha: String?,
         commitMessage: String,
@@ -478,8 +494,8 @@ class GitHubApiClient {
         token: String,
         onProgress: (Float?, String) -> Unit
     ): String {
-        val totalEntries = files.size + deletedPaths.size
-        onProgress(0.42f, "Uploading $totalEntries change(s)...")
+        val totalEntries = files.size + binaryFiles.size + deletedPaths.size
+        onProgress(0.28f, "Uploading $totalEntries change(s)...")
 
         val treeArray = JSONArray()
         files.entries.forEach { (path, content) ->
@@ -492,9 +508,39 @@ class GitHubApiClient {
                 }
             )
         }
+
+        if (binaryFiles.isNotEmpty()) {
+            val totalBin = binaryFiles.size
+            binaryFiles.entries.forEachIndexed { idx, (path, bytes) ->
+                val binProgress = 0.30f + (0.32f * (idx + 1).toFloat() / totalBin.toFloat())
+                onProgress(binProgress, "Uploading binary ${idx + 1}/$totalBin: ${path.substringAfterLast('/')}")
+                val blobPayload = JSONObject().apply {
+                    put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                    put("encoding", "base64")
+                }
+                val blobRes = execute(
+                    "POST",
+                    "https://api.github.com/repos/$owner/$repo/git/blobs",
+                    token,
+                    blobPayload.toString()
+                )
+                if (!blobRes.isSuccess) error(blobRes.errorMessage("Failed to upload binary file '$path'"))
+                val blobSha = JSONObject(blobRes.body).optString("sha", "")
+                    .ifBlank { error("Missing blob SHA for '$path'") }
+                treeArray.put(
+                    JSONObject().apply {
+                        put("path", path)
+                        put("mode", "100644")
+                        put("type", "blob")
+                        put("sha", blobSha)
+                    }
+                )
+            }
+        }
+
         if (baseTreeSha != null) {
             deletedPaths.forEach { path ->
-                if (path !in files) {
+                if (path !in files && path !in binaryFiles) {
                     treeArray.put(
                         JSONObject().apply {
                             put("path", path)
@@ -507,6 +553,7 @@ class GitHubApiClient {
             }
         }
 
+        onProgress(0.66f, "Creating remote Git tree...")
         val treePayload = JSONObject().apply {
             if (!baseTreeSha.isNullOrBlank()) {
                 put("base_tree", baseTreeSha)
@@ -517,7 +564,7 @@ class GitHubApiClient {
         if (!treeRes.isSuccess) error(treeRes.errorMessage("Failed to create Git tree"))
         val treeSha = JSONObject(treeRes.body).optString("sha", "").ifBlank { error("Missing tree SHA") }
 
-        onProgress(0.72f, "Creating commit...")
+        onProgress(0.76f, "Creating commit...")
         val commitPayload = JSONObject().apply {
             put("message", commitMessage.ifBlank { "Push from RonIDE" })
             put("tree", treeSha)

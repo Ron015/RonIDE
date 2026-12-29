@@ -282,7 +282,7 @@ fun GitPanelContent(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 val canPull = hasRemote && !gitState.isSyncing
-                val canPush = hasRemote && !gitState.isSyncing &&
+                val canPush = hasRemote && !gitState.isSyncing && !gitState.pullRequired &&
                     (gitState.aheadCount > 0 || gitState.hasUnpushedCommits || gitState.changes.isNotEmpty())
                 val pushLabel = if (gitState.aheadCount > 0) "Push (${gitState.aheadCount})" else "Push"
                 GitSyncChip(
@@ -317,6 +317,53 @@ fun GitPanelContent(
                     modifier = Modifier.weight(1f).testTag("git_force_push_btn"),
                     onClick = { showForcePushConfirm = true }
                 )
+            }
+
+            if (hasRemote && gitState.pullRequired && !gitState.isSyncing) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp)
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.diffRemoveBg)
+                        .border(1.dp, palette.diffRemoveText.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("git_pull_required_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudDownload,
+                        contentDescription = "Pull required",
+                        tint = palette.diffRemoveText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Remote has new commits. Pull first before pushing.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.diffRemoveText,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        color = palette.accent,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onPullRemote(false) }
+                            .testTag("git_pull_first_btn")
+                    ) {
+                        Text(
+                            text = "Pull Now",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
 
             if (gitState.isSyncing) {
