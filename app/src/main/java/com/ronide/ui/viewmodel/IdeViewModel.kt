@@ -1689,49 +1689,71 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = GitHubApiClient.parseOwnerRepo(gitState.remoteUrl)
         val branch = _uiState.value.gitHubHub.selectedCommitBranch.ifBlank { gitState.currentBranch }
         viewModelScope.launch {
-            if (token.isNotBlank() && _uiState.value.gitHubHub.myRepos.isEmpty()) {
-                launch { loadMyGitHubReposInternal(token) }
-            }
-            if (parsed == null) return@launch
-            val (owner, repo) = parsed
-            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true, errorMessage = null)) }
-            val currentBranch = gitState.currentBranch
-            val branchesJob = launch {
-                gitHubApi.listRemoteBranches(owner, repo, token).onSuccess { branches ->
-                    _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(remoteBranches = branches)) }
+            try {
+                if (token.isNotBlank() && _uiState.value.gitHubHub.myRepos.isEmpty()) {
+                    launch { runCatching { loadMyGitHubReposInternal(token) } }
                 }
-            }
-            val activeProjectId = _uiState.value.activeProject?.id
-            val remoteHeadJob = launch {
-                val remoteSha = if (activeProjectId != null) {
-                    gitEngine.fetchRemoteHeadSha(activeProjectId, token).orEmpty()
-                } else {
-                    gitHubApi.fetchBranchHeadSha(owner, repo, currentBranch, token).orEmpty()
-                }
-                if (remoteSha.isNotBlank()) {
-                    _uiState.update { state ->
-                        val cur = state.gitState
-                        if (cur.remoteUrl != gitState.remoteUrl || cur.currentBranch != currentBranch) {
-                            return@update state
+                if (parsed == null) return@launch
+                val (owner, repo) = parsed
+                _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = true, errorMessage = null)) }
+                val currentBranch = gitState.currentBranch
+                val branchesJob = launch {
+                    runCatching {
+                        gitHubApi.listRemoteBranches(owner, repo, token).onSuccess { branches ->
+                            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(remoteBranches = branches)) }
                         }
-                        val needsPull = cur.lastSyncedRemoteSha.isNotBlank() &&
-                            !remoteSha.equals(cur.lastSyncedRemoteSha, ignoreCase = true)
-                        state.copy(
-                            gitState = cur.copy(
-                                remoteHeadSha = remoteSha,
-                                pullRequired = needsPull
-                            )
-                        )
                     }
                 }
+                val activeProjectId = _uiState.value.activeProject?.id
+                val remoteHeadJob = launch {
+                    runCatching {
+                        val remoteSha = if (activeProjectId != null) {
+                            gitEngine.fetchRemoteHeadSha(activeProjectId, token).orEmpty()
+                        } else {
+                            gitHubApi.fetchBranchHeadSha(owner, repo, currentBranch, token).orEmpty()
+                        }
+                        if (remoteSha.isNotBlank()) {
+                            val needsPull = if (activeProjectId != null) {
+                                gitEngine.isPullRequired(activeProjectId, remoteSha)
+                            } else {
+                                val cur = _uiState.value.gitState
+                                cur.lastSyncedRemoteSha.isNotBlank() &&
+                                    !remoteSha.equals(cur.lastSyncedRemoteSha, ignoreCase = true)
+                            }
+                            _uiState.update { state ->
+                                val cur = state.gitState
+                                if (cur.remoteUrl != gitState.remoteUrl || cur.currentBranch != currentBranch) {
+                                    return@update state
+                                }
+                                state.copy(
+                                    gitState = cur.copy(
+                                        remoteHeadSha = remoteSha,
+                                        pullRequired = needsPull
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                val commitsJob = launch { runCatching { loadRemoteCommitsInternal(owner, repo, branch, token, page = 1, append = false) } }
+                val workflowsJob = launch { runCatching { loadWorkflowsAndRunsInternal(owner, repo, token) } }
+                branchesJob.join()
+                remoteHeadJob.join()
+                commitsJob.join()
+                workflowsJob.join()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        gitHubHub = it.gitHubHub.copy(
+                            errorMessage = e.message ?: "Unable to reach GitHub. Check your internet connection."
+                        )
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
             }
-            val commitsJob = launch { loadRemoteCommitsInternal(owner, repo, branch, token, page = 1, append = false) }
-            val workflowsJob = launch { loadWorkflowsAndRunsInternal(owner, repo, token) }
-            branchesJob.join()
-            remoteHeadJob.join()
-            commitsJob.join()
-            workflowsJob.join()
-            _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
         }
     }
 
@@ -2276,10 +2298,6 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun gitPushRemote(commitMessage: String = "Push from RonIDE", force: Boolean = false) {
         val projectId = _uiState.value.activeProject?.id ?: return
-        if (!force && _uiState.value.gitState.pullRequired) {
-            showToast("Pull required first: remote has new commits")
-            return
-        }
         val token = effectiveGitHubToken()
         viewModelScope.launch {
             saveAllOpenTabs()
@@ -2335,7 +2353,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                                 isSyncing = false,
                                 syncProgress = null,
                                 syncStatusText = "",
-                                pullRequired = if (needsPull) true else it.gitState.pullRequired
+                                pullRequired = needsPull
                             )
                         )
                     }
@@ -3604,8 +3622,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val remoteSha = previous.remoteHeadSha
         val pullReq = when {
-            remoteSha.isNotBlank() && fresh.lastSyncedRemoteSha.isNotBlank() ->
-                !remoteSha.equals(fresh.lastSyncedRemoteSha, ignoreCase = true)
+            remoteSha.isBlank() -> false
+            fresh.lastSyncedRemoteSha.isBlank() -> false
+            remoteSha.equals(fresh.lastSyncedRemoteSha, ignoreCase = true) -> false
             else -> previous.pullRequired
         }
         return fresh.copy(remoteHeadSha = remoteSha, pullRequired = pullReq)

@@ -1010,14 +1010,32 @@ internal class RealGitBackend(
             } else {
                 val detail = res.stderr.ifBlank { res.stdout }.ifBlank { "git push failed (${res.exitCode})" }
                 val lower = detail.lowercase()
-                if (!force && (lower.contains("non-fast-forward") || lower.contains("fetch first") || lower.contains("[rejected]"))) {
-                    Result.failure(
-                        IllegalStateException("Pull required first: remote '$branch' has new commits. Please Pull before pushing.")
-                    )
-                } else {
-                    Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
+                val offlineMsg = formatGitNetworkError(detail)
+                when {
+                    offlineMsg != null -> Result.failure(IllegalStateException(offlineMsg))
+                    !force && (lower.contains("non-fast-forward") || lower.contains("fetch first") || lower.contains("[rejected]")) ->
+                        Result.failure(
+                            IllegalStateException("Pull required first: remote '$branch' has new commits. Please Pull before pushing.")
+                        )
+                    else -> Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
                 }
             }
+        }
+    }
+
+    /**
+     * Checks whether [commitSha] is already an ancestor of (or equal to) local HEAD using real Git.
+     * Returns null if Git CLI is unavailable or the commit object is not present locally.
+     */
+    fun isAncestorOfHead(commitSha: String): Boolean? {
+        val clean = commitSha.trim()
+        if (!PureGitObjectStore.isValidShaHex(clean)) return null
+        val cli = resolveGitBinary() ?: return null
+        val res = runGit(cli, listOf("merge-base", "--is-ancestor", clean, "HEAD"), timeoutSeconds = 10L)
+        return when (res.exitCode) {
+            0 -> true
+            1 -> false
+            else -> null
         }
     }
 
@@ -1054,7 +1072,10 @@ internal class RealGitBackend(
             )
             if (!fetchRes.ok) {
                 val detail = fetchRes.stderr.ifBlank { fetchRes.stdout }.ifBlank { "git fetch failed (${fetchRes.exitCode})" }
-                return@withAskPass Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
+                val offlineMsg = formatGitNetworkError(detail)
+                return@withAskPass Result.failure(
+                    IllegalStateException(offlineMsg ?: detail.lines().takeLast(3).joinToString(" ").trim())
+                )
             }
 
             onProgress(0.85f, if (fastForwardOnly) "Fast-forwarding..." else "Merging remote changes...")
@@ -1063,7 +1084,17 @@ internal class RealGitBackend(
             } else {
                 listOf("merge", "--no-edit", "refs/remotes/origin/$branch")
             }
-            val mergeRes = runGit(cli, mergeArgs, extraEnv = env, timeoutSeconds = 120L)
+            var mergeRes = runGit(cli, mergeArgs, extraEnv = env, timeoutSeconds = 120L)
+            if (!mergeRes.ok && !fastForwardOnly &&
+                mergeRes.stderr.contains("refusing to merge unrelated histories", ignoreCase = true)
+            ) {
+                mergeRes = runGit(
+                    cli,
+                    listOf("merge", "--no-edit", "--allow-unrelated-histories", "refs/remotes/origin/$branch"),
+                    extraEnv = env,
+                    timeoutSeconds = 120L
+                )
+            }
             if (!mergeRes.ok) {
                 val detail = mergeRes.stderr.ifBlank { mergeRes.stdout }.ifBlank { "git merge failed (${mergeRes.exitCode})" }
                 return@withAskPass Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
@@ -1072,6 +1103,21 @@ internal class RealGitBackend(
             onProgress(1f, "Pull complete")
             Result.success(remoteSha)
         }
+    }
+
+    private fun formatGitNetworkError(raw: String): String? {
+        val lower = raw.lowercase()
+        return if (
+            lower.contains("could not resolve host") ||
+            lower.contains("network is unreachable") ||
+            lower.contains("temporary failure in name resolution") ||
+            lower.contains("failed to connect") ||
+            lower.contains("connection timed out") ||
+            lower.contains("couldn't connect to server") ||
+            lower.contains("no route to host")
+        ) {
+            "No internet connection. Check your network and try again."
+        } else null
     }
 
     private fun <T> withAskPass(token: String, block: (Map<String, String>) -> T): T {

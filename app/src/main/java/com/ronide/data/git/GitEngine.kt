@@ -156,10 +156,34 @@ class GitEngine(
     private fun readLastPushedCommitHash(projectId: String): String =
         readMetaJson(projectId).optString("lastPushedCommitHash", "")
 
-    private fun saveLastSyncedState(projectId: String, sha: String?, pushedCommitHash: String?) {
+    private fun readLastSyncedSha(headJson: JSONObject, branch: String): String {
+        val byBranch = headJson.optJSONObject("lastSyncedRemoteShaByBranch")
+        val branchSha = byBranch?.optString(branch, "").orEmpty()
+        if (branchSha.isNotBlank()) return branchSha
+        val savedBranch = headJson.optString("lastSyncedBranch", "")
+        return if (savedBranch.isBlank() || savedBranch == branch) {
+            headJson.optString("lastSyncedRemoteSha", "")
+        } else {
+            ""
+        }
+    }
+
+    private fun saveLastSyncedState(
+        projectId: String,
+        sha: String?,
+        pushedCommitHash: String?,
+        branch: String? = null
+    ) {
         val headJson = readMetaJson(projectId)
+        val resolvedBranch = branch?.takeIf { it.isNotBlank() }
+            ?: runCatching { backend(projectId).store.readCurrentBranch() }.getOrDefault("")
+            .ifBlank { headJson.optString("branch", "main") }
         if (sha != null && sha.isNotBlank()) {
             headJson.put("lastSyncedRemoteSha", sha)
+            headJson.put("lastSyncedBranch", resolvedBranch)
+            val byBranch = headJson.optJSONObject("lastSyncedRemoteShaByBranch") ?: JSONObject()
+            byBranch.put(resolvedBranch, sha)
+            headJson.put("lastSyncedRemoteShaByBranch", byBranch)
         }
         if (pushedCommitHash != null) {
             headJson.put("lastPushedCommitHash", pushedCommitHash)
@@ -193,8 +217,16 @@ class GitEngine(
         }
 
         val remoteTrackingSha = repoBackend.store.resolveRef("refs/remotes/origin/${snap.branch}").orEmpty()
-        val lastSyncedSha = headJson.optString("lastSyncedRemoteSha", "").ifBlank { remoteTrackingSha }
-        val lastPushedCommitHash = headJson.optString("lastPushedCommitHash", "").ifBlank { remoteTrackingSha }
+        val lastSyncedSha = if (snap.usedCli && remoteTrackingSha.isNotBlank()) {
+            remoteTrackingSha
+        } else {
+            readLastSyncedSha(headJson, snap.branch).ifBlank { remoteTrackingSha }
+        }
+        val lastPushedCommitHash = if (snap.usedCli && remoteTrackingSha.isNotBlank()) {
+            remoteTrackingSha
+        } else {
+            headJson.optString("lastPushedCommitHash", "").ifBlank { remoteTrackingSha }
+        }
         val aheadCount = when {
             snap.headSha.isBlank() -> 0
             lastPushedCommitHash.isNotBlank() -> repoBackend.computeAheadCount(snap.headSha, lastPushedCommitHash)
@@ -217,15 +249,37 @@ class GitEngine(
         )
     }
 
-    suspend fun fetchRemoteHeadSha(projectId: String, token: String): String? = withContext(Dispatchers.IO) {
+    suspend fun isPullRequired(projectId: String, remoteHeadSha: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanRemote = remoteHeadSha.trim()
+        if (cleanRemote.isBlank()) return@withContext false
         val repoBackend = backend(projectId)
+        if (!repoBackend.isInitialized()) return@withContext false
         val state = loadRepoState(projectId)
-        val branch = state.currentBranch
-        if (repoBackend.isInitialized() && repoBackend.isUsingCli() && state.remoteUrl.isNotBlank()) {
-            repoBackend.fetchRemoteHeadSha(branch, token)?.let { return@withContext it }
+        if (state.lastSyncedRemoteSha.equals(cleanRemote, ignoreCase = true)) {
+            return@withContext false
         }
-        val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl) ?: return@withContext null
-        apiClient.fetchBranchHeadSha(parsed.first, parsed.second, branch, token)
+        if (repoBackend.isUsingCli()) {
+            when (repoBackend.isAncestorOfHead(cleanRemote)) {
+                true -> return@withContext false
+                false -> return@withContext true
+                null -> Unit
+            }
+        }
+        state.lastSyncedRemoteSha.isNotBlank() &&
+            !state.lastSyncedRemoteSha.equals(cleanRemote, ignoreCase = true)
+    }
+
+    suspend fun fetchRemoteHeadSha(projectId: String, token: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val repoBackend = backend(projectId)
+            val state = loadRepoState(projectId)
+            val branch = state.currentBranch
+            if (repoBackend.isInitialized() && repoBackend.isUsingCli() && state.remoteUrl.isNotBlank()) {
+                repoBackend.fetchRemoteHeadSha(branch, token)?.let { return@runCatching it }
+            }
+            val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl) ?: return@runCatching null
+            apiClient.fetchBranchHeadSha(parsed.first, parsed.second, branch, token)
+        }.getOrNull()
     }
 
     suspend fun initRepo(
@@ -604,18 +658,29 @@ class GitEngine(
             if (repoBackend.store.readRemoteOriginUrl().isBlank()) {
                 repoBackend.store.writeRemoteOriginUrl(canonicalRemote)
             }
+            val resolvedRemoteHeadSha = if (resolvedBranch != targetBranch || remoteHeadSha.isBlank()) {
+                runCatching {
+                    apiClient.fetchBranchHeadSha(owner, repo, resolvedBranch, token).orEmpty()
+                }.getOrDefault(remoteHeadSha)
+            } else {
+                remoteHeadSha
+            }
             writeMetaJson(
                 project.id,
                 JSONObject().apply {
                     put("branch", resolvedBranch)
                     put("remoteUrl", canonicalRemote)
-                    put("lastSyncedRemoteSha", remoteHeadSha)
+                    put("lastSyncedRemoteSha", resolvedRemoteHeadSha)
+                    put("lastSyncedBranch", resolvedBranch)
+                    if (resolvedRemoteHeadSha.isNotBlank()) {
+                        put("lastSyncedRemoteShaByBranch", JSONObject().put(resolvedBranch, resolvedRemoteHeadSha))
+                    }
                     put("lastPushedCommitHash", "")
                 }
             )
             // Initial real Git commit (tracks both text and binary files)
             runCatching { commit(project.id, "Clone $owner/$repo ($resolvedBranch)", authorName) }
-            saveLastSyncedState(project.id, remoteHeadSha, currentHeadCommitHash(project.id))
+            saveLastSyncedState(project.id, resolvedRemoteHeadSha, currentHeadCommitHash(project.id), resolvedBranch)
 
             onProgress(
                 CloneProgressUpdate(
@@ -679,7 +744,7 @@ class GitEngine(
                     onProgress = onProgress
                 )
                 return@withContext cliPull.map { remoteSha ->
-                    saveLastSyncedState(projectId, remoteSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                    saveLastSyncedState(projectId, remoteSha.ifBlank { null }, currentHeadCommitHash(projectId), branch)
                     val refreshed = loadRepoState(projectId)
                     refreshed.copy(
                         lastSyncMessage = if (fastForwardOnly) {
@@ -691,7 +756,7 @@ class GitEngine(
                 }
             }
 
-            val remoteHeadSha = runCatching {
+            var remoteHeadSha = runCatching {
                 apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
             }.getOrDefault("")
 
@@ -739,30 +804,38 @@ class GitEngine(
                 }
             }
 
+            if (remoteHeadSha.isBlank()) {
+                remoteHeadSha = runCatching {
+                    apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
+                }.getOrDefault("")
+            }
+
             onProgress(0.94f, "Updating repository state...")
             val next = loadRepoState(projectId)
             val label = if (fastForwardOnly) "Fast-forward origin/$branch (${remoteHeadSha.take(7)})" else "Pull latest from origin/$branch"
             if (next.changes.isNotEmpty()) {
                 val commitRes = commit(projectId, label, authorName)
-                if (commitRes.isSuccess) {
-                    saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                if (commitRes.isFailure) {
+                    return@withContext commitRes
                 }
+                saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId), branch)
                 onProgress(1f, "Pull complete")
-                commitRes.map {
-                    it.copy(
+                val refreshed = loadRepoState(projectId)
+                Result.success(
+                    refreshed.copy(
                         aheadCount = 0,
                         hasUnpushedCommits = false,
                         lastSyncMessage = if (fastForwardOnly) "Fast-forwarded $branch ($updated files)" else "Pulled $updated files from $branch"
                     )
-                }
+                )
             } else {
-                saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                saveLastSyncedState(projectId, remoteHeadSha.ifBlank { null }, currentHeadCommitHash(projectId), branch)
                 onProgress(1f, "Already up to date")
                 val refreshed = loadRepoState(projectId)
                 Result.success(refreshed.copy(lastSyncMessage = "Already up to date ($updated files checked)"))
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(friendlyNetworkException(e))
         } finally {
             runCatching { tempZip?.delete() }
         }
@@ -810,7 +883,7 @@ class GitEngine(
                 )
                 return@withContext pushRes.map { newSha ->
                     if (newSha.isNotBlank()) {
-                        saveLastSyncedState(projectId, newSha, newSha)
+                        saveLastSyncedState(projectId, newSha, newSha, branch)
                     }
                     val prefix = if (force) "Force pushed" else "Pushed"
                     "$prefix to $owner/$repo ($branch @ ${newSha.take(7)})"
@@ -922,19 +995,24 @@ class GitEngine(
                 binaryFiles = binaryFilesToUpload,
                 onProgress = onProgress
             )
-            pushResult.map { newSha ->
-                // Record a local commit if user pushed uncommitted external changes directly
-                if (state.changes.isNotEmpty()) {
-                    runCatching { commit(projectId, effectiveMessage, "Developer") }
+            pushResult.fold(
+                onSuccess = { newSha ->
+                    // Record a local commit if user pushed uncommitted external changes directly
+                    if (state.changes.isNotEmpty()) {
+                        runCatching { commit(projectId, effectiveMessage, "Developer") }
+                    }
+                    if (newSha.isNotBlank()) {
+                        saveLastSyncedState(projectId, newSha, currentHeadCommitHash(projectId), branch)
+                    }
+                    val prefix = if (force) "Force pushed" else "Pushed"
+                    Result.success("$prefix $pushCount change(s) to $owner/$repo ($branch @ ${newSha.take(7)})")
+                },
+                onFailure = { err ->
+                    Result.failure(friendlyNetworkException(err))
                 }
-                if (newSha.isNotBlank()) {
-                    saveLastSyncedState(projectId, newSha, currentHeadCommitHash(projectId))
-                }
-                val prefix = if (force) "Force pushed" else "Pushed"
-                "$prefix $pushCount change(s) to $owner/$repo ($branch @ ${newSha.take(7)})"
-            }
+            )
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(friendlyNetworkException(e))
         }
     }
 
@@ -1095,15 +1173,37 @@ class GitEngine(
     }
 
     private fun executeGitHubGet(url: String, token: String): JSONObject? {
-        val builder = Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "RonIDE-Android")
-        if (token.isNotBlank()) builder.header("Authorization", "Bearer ${token.trim()}")
-        return httpClient.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val body = resp.body?.string() ?: return null
-            runCatching { JSONObject(body) }.getOrNull()
+        return runCatching {
+            val builder = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "RonIDE-Android")
+            if (token.isNotBlank()) builder.header("Authorization", "Bearer ${token.trim()}")
+            httpClient.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string() ?: return@runCatching null
+                JSONObject(body)
+            }
+        }.getOrNull()
+    }
+
+    private fun friendlyNetworkException(err: Throwable): Throwable = when (err) {
+        is java.net.UnknownHostException,
+        is java.net.ConnectException,
+        is java.net.NoRouteToHostException,
+        is java.net.SocketTimeoutException ->
+            IllegalStateException("No internet connection. Check your network and try again.", err)
+        else -> {
+            val msg = err.message.orEmpty().lowercase()
+            if (msg.contains("unable to resolve host") ||
+                msg.contains("network is unreachable") ||
+                msg.contains("failed to connect") ||
+                msg.contains("timeout")
+            ) {
+                IllegalStateException("No internet connection. Check your network and try again.", err)
+            } else {
+                err
+            }
         }
     }
 

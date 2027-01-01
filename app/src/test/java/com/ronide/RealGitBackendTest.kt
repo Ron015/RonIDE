@@ -402,4 +402,29 @@ class RealGitBackendTest {
         assertFalse("ignored.bin" in files)
         assertFalse("build/output.jar" in files)
     }
+
+    @Test
+    fun isAncestorOfHead_distinguishesBehindVsAheadCommits() {
+        val pure = pureBackend()
+        pure.initRepo()
+        File(tempDir, "a.txt").writeText("v1\n")
+        val c1 = pure.commit("c1", "Dev").getOrThrow()
+        assertEquals(null, pure.isAncestorOfHead(c1))
+
+        val gitBin = findSystemGit() ?: return
+        val cli = RealGitBackend(tempDir, gitBinaryOverride = gitBin)
+        File(tempDir, "a.txt").writeText("v2\n")
+        val c2 = cli.commit("c2", "Dev").getOrThrow()
+
+        // c1 and c2 are both ancestors of (or equal to) HEAD -> no pull required
+        assertEquals(true, cli.isAncestorOfHead(c1))
+        assertEquals(true, cli.isAncestorOfHead(c2))
+
+        // Create a commit on another branch that is NOT in main's HEAD -> pull required
+        cli.createBranch("other", switchImmediately = true).getOrThrow()
+        File(tempDir, "other.txt").writeText("remote\n")
+        val cOther = cli.commit("other commit", "Dev").getOrThrow()
+        cli.checkoutBranch("main").getOrThrow()
+        assertEquals(false, cli.isAncestorOfHead(cOther))
+    }
 }

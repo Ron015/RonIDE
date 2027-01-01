@@ -174,10 +174,10 @@ class GitHubApiClient {
     }
 
     suspend fun fetchBranchHeadSha(owner: String, repo: String, branch: String, token: String): String? = withContext(Dispatchers.IO) {
-        val encodedBranch = URLEncoder.encode(branch, "UTF-8").replace("%2F", "/")
-        val res = execute("GET", "https://api.github.com/repos/$owner/$repo/git/ref/heads/$encodedBranch", token)
-        if (!res.isSuccess) return@withContext null
         runCatching {
+            val encodedBranch = URLEncoder.encode(branch, "UTF-8").replace("%2F", "/")
+            val res = execute("GET", "https://api.github.com/repos/$owner/$repo/git/ref/heads/$encodedBranch", token)
+            if (!res.isSuccess) return@runCatching null
             JSONObject(res.body).optJSONObject("object")?.optString("sha", "")?.ifBlank { null }
         }.getOrNull()
     }
@@ -437,7 +437,7 @@ class GitHubApiClient {
             val remoteHeadSha = JSONObject(refRes.body).optJSONObject("object")?.optString("sha", "").orEmpty()
             if (remoteHeadSha.isBlank()) error("Could not resolve remote branch SHA")
 
-            if (!force && expectedParentSha.isNotBlank() && expectedParentSha != remoteHeadSha) {
+            if (!force && expectedParentSha.isNotBlank() && !expectedParentSha.equals(remoteHeadSha, ignoreCase = true)) {
                 error("Non-fast-forward rejected: remote '$branch' moved to ${remoteHeadSha.take(7)}. Pull / Fast-Forward first, or use Force Push.")
             }
 
