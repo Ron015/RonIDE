@@ -412,6 +412,8 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     binaryType = binaryType,
                     fileSizeBytes = resolvedFile.length()
                 )
+            } else if (resolvedFile != null && resolvedFile.length() > 4_000_000L) {
+                null
             } else {
                 val content = fileRepository.readFile(project.id, entryFile)
                 OpenTab(
@@ -1430,13 +1432,22 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     fun importProjectZip(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val imported = fileRepository.importProjectZip(uri)
-            _uiState.update { it.copy(isBusy = false) }
-            if (imported != null) {
-                openProjectInternal(imported)
-                showToast("Imported ZIP project '${imported.name}'")
-            } else {
-                showToast("No valid files found in ZIP archive")
+            try {
+                saveAllOpenTabs()
+                fileRepository.importProjectZip(uri)
+                    .onSuccess { imported ->
+                        openProjectInternal(imported)
+                        showToast("Imported ZIP project '${imported.name}'")
+                    }
+                    .onFailure { err ->
+                        showToast(err.message ?: "No valid files found in ZIP archive")
+                    }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast(t.message?.takeIf { it.isNotBlank() } ?: "Failed to import ZIP archive")
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
             }
         }
     }
@@ -1690,8 +1701,13 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(remoteBranches = branches)) }
                 }
             }
+            val activeProjectId = _uiState.value.activeProject?.id
             val remoteHeadJob = launch {
-                val remoteSha = gitHubApi.fetchBranchHeadSha(owner, repo, currentBranch, token).orEmpty()
+                val remoteSha = if (activeProjectId != null) {
+                    gitEngine.fetchRemoteHeadSha(activeProjectId, token).orEmpty()
+                } else {
+                    gitHubApi.fetchBranchHeadSha(owner, repo, currentBranch, token).orEmpty()
+                }
                 if (remoteSha.isNotBlank()) {
                     _uiState.update { state ->
                         val cur = state.gitState
@@ -1717,6 +1733,11 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             workflowsJob.join()
             _uiState.update { it.copy(gitHubHub = it.gitHubHub.copy(isLoading = false)) }
         }
+    }
+
+    fun fixGitCliInTerminal() {
+        val projectId = _uiState.value.activeProject?.id ?: return
+        terminalController.runGitRepairInTermux(projectId)
     }
 
     fun gitInitRepo(remoteUrl: String = "") {
@@ -1781,16 +1802,24 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun gitDiscardChange(change: GitFileChange) {
         val projectId = _uiState.value.activeProject?.id ?: return
+        autoSaveJob?.cancel()
+        lastAutoHistoryByPath.remove(change.relativePath)
         viewModelScope.launch {
             if (change.newContent.isNotEmpty()) {
                 val revs = localHistoryStore.recordSnapshot(projectId, change.relativePath, change.newContent, "Pre-Discard")
                 _uiState.update { it.copy(localRevisions = revs) }
             }
-            val gitState = gitEngine.discardChange(projectId, change)
-            reloadOpenTabsFromDisk()
-            _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState), overlay = WorkspaceOverlay.None) }
-            refreshTreeAndGit()
-            showToast("Discarded changes in ${change.relativePath}")
+            gitEngine.discardChange(projectId, change)
+                .onSuccess { gitState ->
+                    autoSaveJob?.cancel()
+                    reloadOpenTabsFromDisk(preserveDirty = false)
+                    _uiState.update { it.copy(gitState = mergeRemoteSyncState(gitState, it.gitState), overlay = WorkspaceOverlay.None) }
+                    refreshTreeAndGit()
+                    showToast("Discarded changes in ${change.relativePath}")
+                }
+                .onFailure { err ->
+                    showToast(err.message ?: "Could not discard changes in ${change.relativePath}")
+                }
         }
     }
 

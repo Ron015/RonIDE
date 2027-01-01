@@ -578,6 +578,20 @@ class TerminalController(
         onToast("Updating Linux package repositories")
     }
 
+    fun runGitRepairInTermux(projectId: String) {
+        val projectDir = fileRepo.getProjectDir(projectId)
+        ensureDefaultSession(projectId)
+        val isFullScreen = uiState.value.overlay is com.ronide.data.model.WorkspaceOverlay.Terminal
+        if (!isFullScreen) {
+            toggleBottomPanel(projectId, forceOpen = true, paneTab = 0)
+        }
+        sessionManager.runCommandInActiveSession(
+            "pkg update && pkg upgrade -y && pkg install -y openssl libcurl git || (apt update && apt upgrade -y && apt install -y openssl libcurl git)",
+            projectDir
+        )
+        onToast("Repairing Git & OpenSSL in Terminal...")
+    }
+
     /**
      * Secondary optional Wandbox / Cloud Fallback Runner (disabled by default in Settings).
      */

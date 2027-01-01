@@ -299,7 +299,7 @@ object TermuxRuntimeRegistry {
             description = "Full native Git command-line version control",
             category = TermuxPkgCategory.DEV_TOOLS,
             binaries = listOf("git"),
-            installCommand = "pkg install -y git || apt install -y git",
+            installCommand = "pkg install -y openssl libcurl git || apt install -y openssl libcurl git",
             uninstallCommand = "pkg uninstall -y git || apt remove -y git"
         ),
         TermuxExtensionPkg(

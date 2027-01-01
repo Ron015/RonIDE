@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -111,7 +112,8 @@ fun GitPanelContent(
     onOpenCloneDialog: () -> Unit,
     onOpenGitHubHub: () -> Unit,
     onOpenGitHubReleases: () -> Unit = onOpenGitHubHub,
-    onOpenLocalHistory: () -> Unit
+    onOpenLocalHistory: () -> Unit,
+    onFixGitCli: () -> Unit = {}
 ) {
     val palette = LocalSyntaxPalette.current
     var subTab by remember { mutableIntStateOf(0) } // 0=Changes, 1=Branches, 2=Commits, 3=Remotes, 4=Workflows, 5=Stash
@@ -231,6 +233,48 @@ fun GitPanelContent(
             }
         }
         HorizontalDivider(color = palette.borderSubtle)
+
+        val brokenReason = gitState.gitCliBrokenReason
+        if (brokenReason != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.diffRemoveBg)
+                    .border(1.dp, palette.diffRemoveText.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                    .testTag("git_broken_cli_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Git CLI unavailable",
+                    tint = palette.diffRemoveText,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = brokenReason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.diffRemoveText,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onFixGitCli,
+                    modifier = Modifier.testTag("git_fix_cli_btn")
+                ) {
+                    Text(
+                        text = "Fix Git",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.accent
+                    )
+                }
+            }
+        }
 
         if (!gitState.isInitialized) {
             Column(

@@ -325,4 +325,81 @@ class RealGitBackendTest {
         assertTrue("Expected fallback commit to succeed: ${commitRes.exceptionOrNull()}", commitRes.isSuccess)
         assertTrue(backend.loadSnapshot().changes.isEmpty())
     }
+
+    @Test
+    fun discardChange_restoresModifiedDeletedAndAddedEvenWithBrokenCli() {
+        val fakeGit = File(tempDir, "broken_git_discard.sh").apply {
+            writeText("#!/bin/sh\necho 'CANNOT LINK EXECUTABLE' >&2\nexit 127\n")
+            setExecutable(true)
+        }
+        val repoDir = File(tempDir, "discard_repo").apply { mkdirs() }
+        val backend = RealGitBackend(repoDir, gitBinaryOverride = fakeGit)
+        backend.initRepo("", defaultBranch = "main")
+
+        File(repoDir, "mod.txt").writeText("original\n")
+        File(repoDir, "del.txt").writeText("keep me\n")
+        backend.commit("initial", "Tester").getOrThrow()
+
+        // Modify one tracked file, delete another, add an untracked file (and stage it)
+        File(repoDir, "mod.txt").writeText("changed externally\n")
+        File(repoDir, "del.txt").delete()
+        File(repoDir, "added.txt").writeText("temp\n")
+        backend.toggleStage("added.txt")
+        backend.toggleStage("mod.txt")
+
+        assertEquals(3, backend.loadSnapshot().changes.size)
+
+        assertTrue(backend.discardChange("mod.txt", GitFileStatus.MODIFIED).isSuccess)
+        assertEquals("original\n", File(repoDir, "mod.txt").readText())
+
+        assertTrue(backend.discardChange("del.txt", GitFileStatus.DELETED).isSuccess)
+        assertEquals("keep me\n", File(repoDir, "del.txt").readText())
+
+        assertTrue(backend.discardChange("added.txt", GitFileStatus.ADDED).isSuccess)
+        assertFalse(File(repoDir, "added.txt").exists())
+
+        assertTrue("Expected clean working tree after discarding all changes", backend.loadSnapshot().changes.isEmpty())
+    }
+
+    @Test
+    fun brokenGitCli_reportsActionableLibcryptoMessage() {
+        val fakeGit = File(tempDir, "broken_git_libcrypto.sh").apply {
+            writeText(
+                "#!/bin/sh\n" +
+                    "echo 'CANNOT LINK EXECUTABLE \"/data/data/com.termux/files/usr/bin/git\": library \"libcrypto.so.4\" not found' >&2\n" +
+                    "exit 1\n"
+            )
+            setExecutable(true)
+        }
+        val repoDir = File(tempDir, "libcrypto_repo").apply { mkdirs() }
+        val backend = RealGitBackend(repoDir, gitBinaryOverride = fakeGit)
+
+        assertFalse(backend.isUsingCli())
+        val reason = backend.brokenCliReason()
+        assertNotNull(reason)
+        assertTrue("Expected libcrypto detail in '$reason'", reason!!.contains("libcrypto.so.4"))
+        assertTrue("Expected actionable Fix Git hint in '$reason'", reason.contains("Fix Git"))
+    }
+
+    @Test
+    fun listTrackableWorkingFiles_includesBinaryAndLargeFiles_respectsGitignore() {
+        val backend = pureBackend()
+        backend.initRepo()
+
+        File(tempDir, ".gitignore").writeText("ignored.bin\nbuild/\n")
+        File(tempDir, "src.kt").writeText("fun main() {}\n")
+        File(tempDir, "app.apk").writeBytes(byteArrayOf(0x50, 0x4B, 0x00, 0x04))
+        File(tempDir, "large.dat").writeBytes(ByteArray(1_200_000) { (it % 251).toByte() })
+        File(tempDir, "ignored.bin").writeBytes(byteArrayOf(1, 2, 3))
+        File(tempDir, "build").mkdirs()
+        File(tempDir, "build/output.jar").writeBytes(byteArrayOf(4, 5, 6))
+
+        val files = backend.listTrackableWorkingFiles().toSet()
+        assertTrue(".gitignore" in files)
+        assertTrue("src.kt" in files)
+        assertTrue("app.apk" in files)
+        assertTrue("large.dat" in files)
+        assertFalse("ignored.bin" in files)
+        assertFalse("build/output.jar" in files)
+    }
 }

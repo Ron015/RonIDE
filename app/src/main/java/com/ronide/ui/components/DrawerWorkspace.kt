@@ -248,6 +248,7 @@ fun DrawerWorkspace(
     onOpenGitHubHub: () -> Unit,
     onOpenGitHubReleases: () -> Unit,
     onOpenLocalHistory: () -> Unit,
+    onGitFixCli: () -> Unit = {},
     onOpenTerminal: () -> Unit,
     onOpenCredits: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -472,7 +473,8 @@ fun DrawerWorkspace(
                     onOpenCloneDialog = { showCloneDialog = true },
                     onOpenGitHubHub = onOpenGitHubHub,
                     onOpenGitHubReleases = onOpenGitHubReleases,
-                    onOpenLocalHistory = onOpenLocalHistory
+                    onOpenLocalHistory = onOpenLocalHistory,
+                    onFixGitCli = onGitFixCli
                 )
 
                 DrawerTab.SNIPPETS -> SnippetsPanel(

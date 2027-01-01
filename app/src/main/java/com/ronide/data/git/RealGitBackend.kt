@@ -40,7 +40,10 @@ internal class RealGitBackend(
 
     private fun stagedCacheFile(): File = File(gitDir, "ronide/staged.paths")
 
-    fun resolveGitBinary(): File? {
+    @Volatile
+    private var lastBrokenCliReason: String? = null
+
+    private fun resolveRawGitBinary(): File? {
         gitBinaryOverride?.let { return if (it.isFile && it.canExecute()) it else null }
         val termuxGit = runCatching {
             File(TermuxConstants.TERMUX_BIN_PREFIX_DIR, "git")
@@ -48,7 +51,58 @@ internal class RealGitBackend(
         return if (termuxGit != null && termuxGit.isFile && termuxGit.canExecute()) termuxGit else null
     }
 
+    fun resolveGitBinary(): File? {
+        val candidate = resolveRawGitBinary() ?: run {
+            lastBrokenCliReason = null
+            return null
+        }
+        val libDir = runCatching { TermuxConstants.TERMUX_LIB_PREFIX_DIR }.getOrNull()
+        val cacheKey = "${candidate.absolutePath}|${candidate.lastModified()}|${candidate.length()}|${libDir?.lastModified() ?: 0L}"
+        val cached = cliHealthCache[cacheKey]
+        if (cached != null) {
+            lastBrokenCliReason = cached.errorMessage
+            return if (cached.healthy) candidate else null
+        }
+        val probe = runGit(candidate, listOf("--version"), timeoutSeconds = 5L)
+        val result = if (probe.ok) {
+            CliHealthResult(healthy = true, errorMessage = null)
+        } else {
+            val rawErr = probe.stderr.ifBlank { probe.stdout }.ifBlank { "exit code ${probe.exitCode}" }
+            val friendly = if (rawErr.contains("libcrypto", ignoreCase = true) ||
+                rawErr.contains("libssl", ignoreCase = true) ||
+                rawErr.contains("CANNOT LINK EXECUTABLE", ignoreCase = true)
+            ) {
+                "Git CLI cannot run ($rawErr). Tap Fix Git to upgrade OpenSSL & Git."
+            } else {
+                "Git CLI failed to start: $rawErr"
+            }
+            CliHealthResult(healthy = false, errorMessage = friendly)
+        }
+        cliHealthCache[cacheKey] = result
+        lastBrokenCliReason = result.errorMessage
+        return if (result.healthy) candidate else null
+    }
+
+    fun brokenCliReason(): String? {
+        resolveGitBinary()
+        return lastBrokenCliReason
+    }
+
     fun isUsingCli(): Boolean = resolveGitBinary() != null
+
+    /**
+     * Lists all working-tree files eligible to be tracked by Git (respecting `.gitignore` and keeping
+     * already-tracked files), with zero binary-extension or file-size exclusions.
+     */
+    fun listTrackableWorkingFiles(): List<String> {
+        val headSha = store.readHeadCommitSha()
+        val headTree = if (!headSha.isNullOrBlank()) store.flattenCommitTree(headSha) else emptyMap()
+        val ignoreMatcher = store.loadIgnoreMatcher()
+        val trackedDirs = buildTrackedDirSet(headTree.keys)
+        val workingFiles = linkedMapOf<String, File>()
+        walkWorkingTree(workTree, "", headTree.keys, trackedDirs, ignoreMatcher, workingFiles, 0)
+        return workingFiles.keys.sorted()
+    }
 
     fun isInitialized(): Boolean = store.isValidRepo()
 
@@ -379,36 +433,92 @@ internal class RealGitBackend(
         }
     }
 
-    fun discardChange(relativePath: String, status: GitFileStatus) {
-        val cli = resolveGitBinary()
-        if (cli != null) {
-            if (status == GitFileStatus.ADDED) {
-                val hasHead = runGit(cli, listOf("rev-parse", "--verify", "HEAD")).ok
-                if (hasHead) runGit(cli, listOf("reset", "HEAD", "--", relativePath))
-                else runGit(cli, listOf("rm", "--cached", "-f", "--", relativePath))
-                File(workTree, relativePath).delete()
-            } else {
-                runGit(cli, listOf("checkout", "HEAD", "--", relativePath))
-            }
-            return
+    fun discardChange(relativePath: String, status: GitFileStatus): Result<Unit> {
+        store.invalidateCache()
+        val cleanRel = relativePath.replace('\\', '/').trimStart('/')
+        if (cleanRel.isEmpty() || cleanRel.split('/').any { it == ".." }) {
+            return Result.failure(IllegalArgumentException("Invalid file path: $relativePath"))
+        }
+        val workRootCanonical = runCatching { workTree.canonicalPath }.getOrElse {
+            return Result.failure(it)
+        }
+        val diskFile = File(workTree, cleanRel)
+        val diskCanonical = runCatching { diskFile.canonicalPath }.getOrElse {
+            return Result.failure(it)
+        }
+        if (diskCanonical != workRootCanonical && !diskCanonical.startsWith("$workRootCanonical${File.separator}")) {
+            return Result.failure(IllegalArgumentException("Path outside repository: $relativePath"))
         }
 
-        val diskFile = File(workTree, relativePath)
-        if (status == GitFileStatus.ADDED) {
-            diskFile.delete()
-        } else {
-            val headSha = store.readHeadCommitSha()
-            val tree = store.flattenCommitTree(headSha)
-            val blobSha = tree[relativePath]?.second
-            val blobObj = blobSha?.let { store.readObject(it) }
-            if (blobObj != null) {
-                diskFile.parentFile?.mkdirs()
-                diskFile.writeBytes(blobObj.content)
+        val headSha = store.readHeadCommitSha()
+        val headTree = if (!headSha.isNullOrBlank()) store.flattenCommitTree(headSha) else emptyMap()
+        val headBlobSha = headTree[cleanRel]?.second
+        val isTrackedInHead = headBlobSha != null
+
+        val cli = resolveGitBinary()
+        var cliOk = false
+        if (cli != null) {
+            cliOk = if (!isTrackedInHead) {
+                val hasHead = !headSha.isNullOrBlank() || runGit(cli, listOf("rev-parse", "--verify", "HEAD")).ok
+                if (hasHead) runGit(cli, listOf("reset", "HEAD", "--", cleanRel))
+                else runGit(cli, listOf("rm", "--cached", "-f", "--", cleanRel))
+                if (diskFile.exists()) {
+                    runCatching { diskFile.deleteRecursively() }
+                }
+                !diskFile.exists()
+            } else {
+                val checkoutRes = runGit(cli, listOf("checkout", "HEAD", "--", cleanRel))
+                if (checkoutRes.ok) {
+                    true
+                } else {
+                    val restoreRes = runGit(
+                        cli,
+                        listOf("restore", "--source=HEAD", "--staged", "--worktree", "--", cleanRel)
+                    )
+                    restoreRes.ok
+                }
+            }
+            if (cliOk && isTrackedInHead) {
+                val actualSha = if (diskFile.isFile) {
+                    runCatching { store.computeFileBlobSha(diskFile) }.getOrNull()
+                } else null
+                if (actualSha == null || !actualSha.equals(headBlobSha, ignoreCase = true)) {
+                    cliOk = false
+                }
             }
         }
+
+        if (!cliOk) {
+            if (!isTrackedInHead) {
+                if (diskFile.exists() && !runCatching { diskFile.deleteRecursively() }.getOrDefault(false)) {
+                    return Result.failure(IllegalStateException("Could not delete '$cleanRel'"))
+                }
+            } else {
+                val blobObj = store.readObject(headBlobSha)
+                    ?: return Result.failure(IllegalStateException("Could not read HEAD snapshot for '$cleanRel'"))
+                val writeRes = runCatching {
+                    if (diskFile.isDirectory) diskFile.deleteRecursively()
+                    diskFile.parentFile?.mkdirs()
+                    diskFile.writeBytes(blobObj.content)
+                }
+                if (writeRes.isFailure) {
+                    return Result.failure(
+                        writeRes.exceptionOrNull() ?: IllegalStateException("Could not restore '$cleanRel'")
+                    )
+                }
+                if (cli != null) {
+                    // Keep CLI index aligned with HEAD after pure fallback restore
+                    runGit(cli, listOf("reset", "HEAD", "--", cleanRel))
+                }
+            }
+        }
+
         val staged = readStagedSet().toMutableSet()
-        staged.remove(relativePath)
-        writeStagedSet(staged)
+        if (staged.remove(cleanRel)) {
+            writeStagedSet(staged)
+        }
+        store.invalidateCache()
+        return Result.success(Unit)
     }
 
     fun commit(
@@ -840,28 +950,277 @@ internal class RealGitBackend(
         f.writeText(paths.sorted().joinToString("\n"), Charsets.UTF_8)
     }
 
+    /**
+     * Uses real Termux `git ls-remote` to query the remote branch commit SHA.
+     */
+    fun fetchRemoteHeadSha(branch: String, token: String): String? {
+        val cli = resolveGitBinary() ?: return null
+        return withAskPass(token) { env ->
+            val res = runGit(
+                cli,
+                listOf("ls-remote", "--heads", "origin", "refs/heads/$branch"),
+                extraEnv = env,
+                timeoutSeconds = 30L
+            )
+            if (!res.ok) null
+            else res.stdout.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?.substringBefore('\t')
+                ?.substringBefore(' ')
+                ?.takeIf { PureGitObjectStore.isValidShaHex(it) }
+                ?.lowercase()
+        }
+    }
+
+    /**
+     * Performs a real `git push` with native Git pack protocol — handles text, binary, large files,
+     * executable modes, deletions, and full commit history identically.
+     */
+    fun push(
+        branch: String,
+        token: String,
+        force: Boolean,
+        onProgress: (Float?, String) -> Unit = { _, _ -> }
+    ): Result<String> {
+        val cli = resolveGitBinary()
+            ?: return Result.failure(IllegalStateException(lastBrokenCliReason ?: "Git CLI is not available"))
+        return withAskPass(token) { env ->
+            val args = buildList {
+                add("push")
+                add("--progress")
+                add("-u")
+                if (force) add("--force")
+                add("origin")
+                add("HEAD:refs/heads/$branch")
+            }
+            val res = runGitStreaming(
+                cli,
+                args,
+                extraEnv = env,
+                timeoutSeconds = 600L,
+                onLine = { line ->
+                    val frac = parseGitTransferProgress(line, isPush = true)
+                    onProgress(frac, line.take(80))
+                }
+            )
+            if (res.ok) {
+                val headSha = runGit(cli, listOf("rev-parse", "HEAD")).stdout.trim()
+                Result.success(headSha)
+            } else {
+                val detail = res.stderr.ifBlank { res.stdout }.ifBlank { "git push failed (${res.exitCode})" }
+                val lower = detail.lowercase()
+                if (!force && (lower.contains("non-fast-forward") || lower.contains("fetch first") || lower.contains("[rejected]"))) {
+                    Result.failure(
+                        IllegalStateException("Pull required first: remote '$branch' has new commits. Please Pull before pushing.")
+                    )
+                } else {
+                    Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
+                }
+            }
+        }
+    }
+
+    /**
+     * Performs a real `git fetch` + `git merge --ff-only` / `git pull --no-edit`.
+     */
+    fun pull(
+        branch: String,
+        token: String,
+        fastForwardOnly: Boolean,
+        authorName: String,
+        authorEmail: String = "dev@ronide.local",
+        onProgress: (Float?, String) -> Unit = { _, _ -> }
+    ): Result<String> {
+        val cli = resolveGitBinary()
+            ?: return Result.failure(IllegalStateException(lastBrokenCliReason ?: "Git CLI is not available"))
+        return withAskPass(token) { baseEnv ->
+            val env = baseEnv + mapOf(
+                "GIT_AUTHOR_NAME" to authorName.trim().ifBlank { "Developer" },
+                "GIT_AUTHOR_EMAIL" to authorEmail.trim().ifBlank { "dev@ronide.local" },
+                "GIT_COMMITTER_NAME" to authorName.trim().ifBlank { "Developer" },
+                "GIT_COMMITTER_EMAIL" to authorEmail.trim().ifBlank { "dev@ronide.local" }
+            )
+            onProgress(0.05f, "Fetching origin/$branch...")
+            val fetchRes = runGitStreaming(
+                cli,
+                listOf("fetch", "--progress", "origin", "refs/heads/$branch:refs/remotes/origin/$branch"),
+                extraEnv = env,
+                timeoutSeconds = 600L,
+                onLine = { line ->
+                    val frac = parseGitTransferProgress(line, isPush = false)
+                    onProgress(frac, line.take(80))
+                }
+            )
+            if (!fetchRes.ok) {
+                val detail = fetchRes.stderr.ifBlank { fetchRes.stdout }.ifBlank { "git fetch failed (${fetchRes.exitCode})" }
+                return@withAskPass Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
+            }
+
+            onProgress(0.85f, if (fastForwardOnly) "Fast-forwarding..." else "Merging remote changes...")
+            val mergeArgs = if (fastForwardOnly) {
+                listOf("merge", "--ff-only", "refs/remotes/origin/$branch")
+            } else {
+                listOf("merge", "--no-edit", "refs/remotes/origin/$branch")
+            }
+            val mergeRes = runGit(cli, mergeArgs, extraEnv = env, timeoutSeconds = 120L)
+            if (!mergeRes.ok) {
+                val detail = mergeRes.stderr.ifBlank { mergeRes.stdout }.ifBlank { "git merge failed (${mergeRes.exitCode})" }
+                return@withAskPass Result.failure(IllegalStateException(detail.lines().takeLast(3).joinToString(" ").trim()))
+            }
+            val remoteSha = runGit(cli, listOf("rev-parse", "refs/remotes/origin/$branch")).stdout.trim()
+            onProgress(1f, "Pull complete")
+            Result.success(remoteSha)
+        }
+    }
+
+    private fun <T> withAskPass(token: String, block: (Map<String, String>) -> T): T {
+        if (token.isBlank()) {
+            return block(emptyMap())
+        }
+        val tmpDir = runCatching {
+            TermuxConstants.TERMUX_TMP_PREFIX_DIR.apply { if (!exists()) mkdirs() }
+        }.getOrNull() ?: return block(emptyMap())
+        val shBin = runCatching {
+            File(TermuxConstants.TERMUX_BIN_PREFIX_DIR, "sh").takeIf { it.isFile && it.canExecute() }?.absolutePath
+        }.getOrNull() ?: "/system/bin/sh"
+        val askPass = runCatching {
+            File.createTempFile("ronide_askpass_", ".sh", tmpDir).apply {
+                writeText(
+                    "#!$shBin\n" +
+                        "case \"\$1\" in\n" +
+                        "  *Username*|*username*) printf '%s\\n' 'x-access-token' ;;\n" +
+                        "  *Password*|*password*) printf '%s\\n' \"\$RONIDE_GIT_TOKEN\" ;;\n" +
+                        "esac\n"
+                )
+                setExecutable(true, true)
+                setReadable(true, true)
+            }
+        }.getOrNull() ?: return block(emptyMap())
+        return try {
+            val env = mutableMapOf(
+                "GIT_ASKPASS" to askPass.absolutePath,
+                "RONIDE_GIT_TOKEN" to token.trim(),
+                "GIT_TERMINAL_PROMPT" to "0",
+                "SSH_ASKPASS" to askPass.absolutePath
+            )
+            runCatching {
+                val caFile = File(TermuxConstants.TERMUX_ETC_PREFIX_DIR_PATH, "tls/cert.pem")
+                if (caFile.isFile) env["GIT_SSL_CAINFO"] = caFile.absolutePath
+            }
+            block(env)
+        } finally {
+            runCatching { askPass.delete() }
+        }
+    }
+
+    private fun parseGitTransferProgress(line: String, isPush: Boolean): Float? {
+        val pct = Regex("""(\d{1,3})%""").find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: return null
+        val p = (pct / 100f).coerceIn(0f, 1f)
+        val lower = line.lowercase()
+        return if (isPush) {
+            when {
+                lower.contains("counting") -> 0.05f + p * 0.15f
+                lower.contains("compressing") -> 0.20f + p * 0.20f
+                lower.contains("writing") -> 0.40f + p * 0.50f
+                else -> 0.90f
+            }
+        } else {
+            when {
+                lower.contains("counting") -> 0.05f + p * 0.10f
+                lower.contains("receiving") -> 0.15f + p * 0.50f
+                lower.contains("resolving") -> 0.65f + p * 0.18f
+                else -> 0.85f
+            }
+        }
+    }
+
+    private fun runGitStreaming(
+        gitBin: File,
+        args: List<String>,
+        extraEnv: Map<String, String> = emptyMap(),
+        timeoutSeconds: Long = 600L,
+        onLine: (String) -> Unit
+    ): CmdResult {
+        return runCatching {
+            val cmd = mutableListOf(gitBin.absolutePath, "-c", "safe.directory=*", "-c", "core.quotepath=false")
+            cmd.addAll(args)
+            val pb = ProcessBuilder(cmd).directory(workTree)
+            applyTermuxEnv(pb.environment(), extraEnv)
+
+            val process = pb.start()
+            val errBuf = StringBuilder()
+            val errThread = Thread {
+                runCatching {
+                    val reader = process.errorStream.bufferedReader(Charsets.UTF_8)
+                    val cur = StringBuilder()
+                    while (true) {
+                        val ch = reader.read()
+                        if (ch == -1) break
+                        if (ch == '\r'.code || ch == '\n'.code) {
+                            val s = cur.toString().trim()
+                            cur.setLength(0)
+                            if (s.isNotEmpty()) {
+                                synchronized(errBuf) {
+                                    if (errBuf.length < 32_000) errBuf.append(s).append('\n')
+                                }
+                                onLine(s)
+                            }
+                        } else if (cur.length < 512) {
+                            cur.append(ch.toChar())
+                        }
+                    }
+                    val tail = cur.toString().trim()
+                    if (tail.isNotEmpty()) {
+                        synchronized(errBuf) {
+                            if (errBuf.length < 32_000) errBuf.append(tail)
+                        }
+                        onLine(tail)
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val stdoutBytes = process.inputStream.use { readCapped(it, 2 * 1024 * 1024) }
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                errThread.join(500)
+                return CmdResult(-1, "", "git command timed out after ${timeoutSeconds}s")
+            }
+            errThread.join(1500)
+            val errText = synchronized(errBuf) { errBuf.toString().trim() }
+            CmdResult(process.exitValue(), String(stdoutBytes, Charsets.UTF_8), errText)
+        }.getOrElse { err ->
+            CmdResult(-1, "", err.message ?: "Failed to invoke git")
+        }
+    }
+
+    private fun applyTermuxEnv(env: MutableMap<String, String>, extraEnv: Map<String, String>) {
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["LC_ALL"] = "C"
+        runCatching {
+            val prefix = TermuxConstants.TERMUX_PREFIX_DIR_PATH
+            env["PREFIX"] = prefix
+            env["HOME"] = TermuxConstants.TERMUX_HOME_DIR_PATH
+            env["PATH"] = "${TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH}:${env["PATH"].orEmpty()}"
+            env["LD_LIBRARY_PATH"] = "$prefix/lib"
+            env["TMPDIR"] = "$prefix/tmp"
+        }
+        extraEnv.forEach { (k, v) -> env[k] = v }
+    }
+
     private fun runGitBytes(
         gitBin: File,
         args: List<String>,
         extraEnv: Map<String, String> = emptyMap(),
-        maxBytes: Int = 2 * 1024 * 1024
+        maxBytes: Int = 2 * 1024 * 1024,
+        timeoutSeconds: Long = 15L
     ): Triple<Int, ByteArray, String> {
         return runCatching {
             val cmd = mutableListOf(gitBin.absolutePath, "-c", "safe.directory=*", "-c", "core.quotepath=false")
             cmd.addAll(args)
             val pb = ProcessBuilder(cmd).directory(workTree)
-            val env = pb.environment()
-            env["GIT_TERMINAL_PROMPT"] = "0"
-            env["LC_ALL"] = "C"
-            runCatching {
-                val prefix = TermuxConstants.TERMUX_PREFIX_DIR_PATH
-                env["PREFIX"] = prefix
-                env["HOME"] = TermuxConstants.TERMUX_HOME_DIR_PATH
-                env["PATH"] = "${TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH}:${env["PATH"].orEmpty()}"
-                env["LD_LIBRARY_PATH"] = "$prefix/lib"
-                env["TMPDIR"] = "$prefix/tmp"
-            }
-            extraEnv.forEach { (k, v) -> env[k] = v }
+            applyTermuxEnv(pb.environment(), extraEnv)
 
             val process = pb.start()
             var stderrText = ""
@@ -872,7 +1231,7 @@ internal class RealGitBackend(
             }.apply { isDaemon = true; start() }
 
             val stdoutBytes = process.inputStream.use { readCapped(it, maxBytes) }
-            val finished = process.waitFor(15, TimeUnit.SECONDS)
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
                 errThread.join(500)
@@ -889,9 +1248,10 @@ internal class RealGitBackend(
         gitBin: File,
         args: List<String>,
         extraEnv: Map<String, String> = emptyMap(),
-        maxBytes: Int = 2 * 1024 * 1024
+        maxBytes: Int = 2 * 1024 * 1024,
+        timeoutSeconds: Long = 15L
     ): CmdResult {
-        val (code, outBytes, errText) = runGitBytes(gitBin, args, extraEnv, maxBytes)
+        val (code, outBytes, errText) = runGitBytes(gitBin, args, extraEnv, maxBytes, timeoutSeconds)
         return CmdResult(code, String(outBytes, Charsets.UTF_8), errText)
     }
 
@@ -924,6 +1284,10 @@ internal class RealGitBackend(
     }
 
     companion object {
+        private data class CliHealthResult(val healthy: Boolean, val errorMessage: String?)
+
+        private val cliHealthCache = java.util.concurrent.ConcurrentHashMap<String, CliHealthResult>()
+
         private const val MAX_WALK_DEPTH = 16
         private const val MAX_WORKTREE_FILES = 15_000
         private const val MAX_DIFF_TEXT_BYTES = 512_000

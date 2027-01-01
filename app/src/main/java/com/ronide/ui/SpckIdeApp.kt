@@ -259,7 +259,16 @@ fun SpckIdeApp(
     val onPickDefaultProjectsDir = remember { { showDefaultProjectsDirDialog = true } }
     val onImportFileClick = remember(importFileLauncher) { { importFileLauncher.launch(arrayOf("*/*")) } }
     val onImportZipClick = remember(importZipLauncher) {
-        { importZipLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }
+        {
+            runCatching {
+                importZipLauncher.launch(
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+                )
+            }.onFailure {
+                runCatching { importZipLauncher.launch(arrayOf("*/*")) }
+            }
+            Unit
+        }
     }
     val onExportZipClick = remember(viewModel, exportZipLauncher) {
         { exportZipLauncher.launch(viewModel.currentExportZipFileName()) }
@@ -1058,6 +1067,10 @@ private fun DrawerSection(
         onGitCreateWorkflowTemplate = { tpl ->
             viewModel.createWorkflowTemplateFile(tpl)
             if (!usePermanentSidebar) onCloseDrawer()
+        },
+        onGitFixCli = {
+            if (!usePermanentSidebar) onCloseDrawer()
+            viewModel.fixGitCliInTerminal()
         },
         onInsertSnippet = { snippet ->
             viewModel.insertSnippet(snippet)

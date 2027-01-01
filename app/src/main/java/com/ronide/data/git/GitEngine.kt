@@ -171,7 +171,10 @@ class GitEngine(
         migrateLegacyGitIfNeeded(projectId)
         val repoBackend = backend(projectId)
         if (!repoBackend.isInitialized()) {
-            return@withContext GitRepoState(isInitialized = false)
+            return@withContext GitRepoState(
+                isInitialized = false,
+                gitCliBrokenReason = repoBackend.brokenCliReason()
+            )
         }
 
         val snap = repoBackend.loadSnapshot()
@@ -209,8 +212,20 @@ class GitEngine(
             hasUnpushedCommits = aheadCount > 0,
             changes = snap.changes,
             commits = snap.commits,
-            stashes = readStashes(projectId)
+            stashes = readStashes(projectId),
+            gitCliBrokenReason = repoBackend.brokenCliReason()
         )
+    }
+
+    suspend fun fetchRemoteHeadSha(projectId: String, token: String): String? = withContext(Dispatchers.IO) {
+        val repoBackend = backend(projectId)
+        val state = loadRepoState(projectId)
+        val branch = state.currentBranch
+        if (repoBackend.isInitialized() && repoBackend.isUsingCli() && state.remoteUrl.isNotBlank()) {
+            repoBackend.fetchRemoteHeadSha(branch, token)?.let { return@withContext it }
+        }
+        val parsed = GitHubApiClient.parseOwnerRepo(state.remoteUrl) ?: return@withContext null
+        apiClient.fetchBranchHeadSha(parsed.first, parsed.second, branch, token)
     }
 
     suspend fun initRepo(
@@ -274,9 +289,9 @@ class GitEngine(
         loadRepoState(projectId)
     }
 
-    suspend fun discardChange(projectId: String, change: GitFileChange): GitRepoState = withContext(Dispatchers.IO) {
+    suspend fun discardChange(projectId: String, change: GitFileChange): Result<GitRepoState> = withContext(Dispatchers.IO) {
         backend(projectId).discardChange(change.relativePath, change.status)
-        loadRepoState(projectId)
+            .map { loadRepoState(projectId) }
     }
 
     suspend fun commit(
@@ -654,6 +669,28 @@ class GitEngine(
                 )
             }
 
+            val repoBackend = backend(projectId)
+            if (repoBackend.isInitialized() && repoBackend.isUsingCli()) {
+                val cliPull = repoBackend.pull(
+                    branch = branch,
+                    token = token,
+                    fastForwardOnly = fastForwardOnly,
+                    authorName = authorName,
+                    onProgress = onProgress
+                )
+                return@withContext cliPull.map { remoteSha ->
+                    saveLastSyncedState(projectId, remoteSha.ifBlank { null }, currentHeadCommitHash(projectId))
+                    val refreshed = loadRepoState(projectId)
+                    refreshed.copy(
+                        lastSyncMessage = if (fastForwardOnly) {
+                            "Fast-forwarded $branch via git (${remoteSha.take(7)})"
+                        } else {
+                            "Pulled $branch via git (${remoteSha.take(7)})"
+                        }
+                    )
+                }
+            }
+
             val remoteHeadSha = runCatching {
                 apiClient.fetchBranchHeadSha(owner, repo, branch, token).orEmpty()
             }.getOrDefault("")
@@ -750,6 +787,35 @@ class GitEngine(
             val branch = state.currentBranch
 
             val repoBackend = backend(projectId)
+            val effectiveMessage = commitMessage.trim().ifBlank {
+                state.commits.firstOrNull { it.branch == branch }?.message
+                    ?: if (force) "Force push from RonIDE" else "Push from RonIDE"
+            }
+
+            if (repoBackend.isInitialized() && repoBackend.isUsingCli()) {
+                if (state.changes.isNotEmpty()) {
+                    onProgress(0.08f, "Committing ${state.changes.size} change(s)...")
+                    val commitRes = commit(projectId, effectiveMessage, "Developer")
+                    if (commitRes.isFailure) {
+                        return@withContext Result.failure(
+                            commitRes.exceptionOrNull() ?: IllegalStateException("Failed to commit changes before push")
+                        )
+                    }
+                }
+                val pushRes = repoBackend.push(
+                    branch = branch,
+                    token = token,
+                    force = force,
+                    onProgress = onProgress
+                )
+                return@withContext pushRes.map { newSha ->
+                    if (newSha.isNotBlank()) {
+                        saveLastSyncedState(projectId, newSha, newSha)
+                    }
+                    val prefix = if (force) "Force pushed" else "Pushed"
+                    "$prefix to $owner/$repo ($branch @ ${newSha.take(7)})"
+                }
+            }
 
             if (!force && state.lastSyncedRemoteSha.isNotBlank()) {
                 onProgress(0.08f, "Checking remote branch '$branch'...")
@@ -763,30 +829,34 @@ class GitEngine(
                 }
             }
 
-            val allWorkingPaths = fileRepo.listAllRelativeFiles(projectId)
-                .filter { rel ->
-                    val f = fileRepo.resolveProjectFile(projectId, rel)
-                    f != null && f.isFile && f.length() <= MAX_PUSH_BINARY_BYTES
-                }
+            val allWorkingPaths = repoBackend.listTrackableWorkingFiles()
             val workingSet = allWorkingPaths.toSet()
 
-            fun collectWorkingEntries(paths: Iterable<String>): Pair<Map<String, String>, Map<String, ByteArray>> {
+            fun collectWorkingEntries(paths: Iterable<String>): Result<Pair<Map<String, String>, Map<String, ByteArray>>> {
                 val texts = linkedMapOf<String, String>()
                 val binaries = linkedMapOf<String, ByteArray>()
                 for (path in paths) {
                     val diskFile = fileRepo.resolveProjectFile(projectId, path) ?: continue
-                    if (!diskFile.isFile || diskFile.length() > MAX_PUSH_BINARY_BYTES) continue
-                    val rawBytes = runCatching { diskFile.readBytes() }.getOrNull() ?: continue
-                    val isBin = isLikelyBinary(path) ||
-                        diskFile.length() > MAX_TRACKED_TEXT_BYTES ||
-                        repoBackend.store.isBinaryBytes(rawBytes)
-                    if (isBin) {
-                        binaries[path] = rawBytes
-                    } else {
+                    if (!diskFile.isFile) continue
+                    val len = diskFile.length()
+                    if (len > MAX_GITHUB_BLOB_BYTES) {
+                        val sizeMb = "%.1f MB".format(len / (1024.0 * 1024.0))
+                        return Result.failure(
+                            IllegalStateException(
+                                "'$path' ($sizeMb) exceeds GitHub's 100 MB file limit."
+                            )
+                        )
+                    }
+                    val rawBytes = runCatching { diskFile.readBytes() }.getOrElse { err ->
+                        return Result.failure(IllegalStateException("Failed to read '$path': ${err.message}"))
+                    }
+                    if (len <= REST_INLINE_TEXT_WIRE_BYTES && !repoBackend.store.isBinaryBytes(rawBytes)) {
                         texts[path] = rawBytes.toString(Charsets.UTF_8)
+                    } else {
+                        binaries[path] = rawBytes
                     }
                 }
-                return texts to binaries
+                return Result.success(texts to binaries)
             }
 
             val lastPushedHash = readLastPushedCommitHash(projectId)
@@ -812,39 +882,31 @@ class GitEngine(
                     if (changedPaths.isEmpty() && removed.isEmpty() && state.aheadCount == 0 && state.changes.isEmpty()) {
                         return@withContext Result.failure(IllegalStateException("Nothing to push — branch '$branch' is already up to date."))
                     }
-                    if (changedPaths.isNotEmpty() || removed.isNotEmpty()) {
-                        val (texts, bins) = collectWorkingEntries(changedPaths)
-                        textFilesToUpload = texts
-                        binaryFilesToUpload = bins
-                        deletedPaths = removed
-                        useBaseTree = true
+                    val collected = if (changedPaths.isNotEmpty() || removed.isNotEmpty()) {
+                        collectWorkingEntries(changedPaths)
                     } else {
-                        val (texts, bins) = collectWorkingEntries(allWorkingPaths)
-                        textFilesToUpload = texts
-                        binaryFilesToUpload = bins
-                        deletedPaths = emptySet()
-                        useBaseTree = false
-                    }
+                        collectWorkingEntries(allWorkingPaths)
+                    }.getOrElse { return@withContext Result.failure(it) }
+                    textFilesToUpload = collected.first
+                    binaryFilesToUpload = collected.second
+                    deletedPaths = if (changedPaths.isNotEmpty() || removed.isNotEmpty()) removed else emptySet()
+                    useBaseTree = changedPaths.isNotEmpty() || removed.isNotEmpty()
                 } else {
-                    val (texts, bins) = collectWorkingEntries(allWorkingPaths)
-                    textFilesToUpload = texts
-                    binaryFilesToUpload = bins
+                    val collected = collectWorkingEntries(allWorkingPaths).getOrElse { return@withContext Result.failure(it) }
+                    textFilesToUpload = collected.first
+                    binaryFilesToUpload = collected.second
                     deletedPaths = emptySet()
                     useBaseTree = false
                 }
             } else {
-                val (texts, bins) = collectWorkingEntries(allWorkingPaths)
-                textFilesToUpload = texts
-                binaryFilesToUpload = bins
+                val collected = collectWorkingEntries(allWorkingPaths).getOrElse { return@withContext Result.failure(it) }
+                textFilesToUpload = collected.first
+                binaryFilesToUpload = collected.second
                 deletedPaths = emptySet()
                 useBaseTree = false
             }
 
             val pushCount = textFilesToUpload.size + binaryFilesToUpload.size + deletedPaths.size
-            val effectiveMessage = commitMessage.trim().ifBlank {
-                state.commits.firstOrNull { it.branch == branch }?.message
-                    ?: if (force) "Force push from RonIDE" else "Push from RonIDE"
-            }
 
             val pushResult = apiClient.pushTreeAtomic(
                 owner = owner,
@@ -869,8 +931,7 @@ class GitEngine(
                     saveLastSyncedState(projectId, newSha, currentHeadCommitHash(projectId))
                 }
                 val prefix = if (force) "Force pushed" else "Pushed"
-                val binaryNote = if (binaryFilesToUpload.isNotEmpty()) " (${binaryFilesToUpload.size} binary)" else ""
-                "$prefix $pushCount change(s)$binaryNote to $owner/$repo ($branch @ ${newSha.take(7)})"
+                "$prefix $pushCount change(s) to $owner/$repo ($branch @ ${newSha.take(7)})"
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -1046,27 +1107,8 @@ class GitEngine(
         }
     }
 
-    private fun isLikelyBinary(path: String): Boolean {
-        val ext = path.substringAfterLast('.', "").lowercase()
-        return ext in setOf(
-            "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "heic", "avif",
-            "woff", "woff2", "ttf", "otf", "eot",
-            "mp4", "mkv", "webm", "mov", "avi", "mp3", "wav", "ogg", "flac", "m4a",
-            "pdf", "zip", "tar", "gz", "7z", "rar", "bz2", "xz",
-            "jar", "apk", "aab", "so", "dll", "exe", "bin", "class", "dex", "o", "a",
-            "db", "sqlite", "sqlite3", "keystore", "jks", "p12", "wasm"
-        )
-    }
-
-    private fun isTextTrackedFile(projectId: String, relativePath: String): Boolean {
-        if (isLikelyBinary(relativePath)) return false
-        val file = fileRepo.resolveProjectFile(projectId, relativePath) ?: return false
-        return file.isFile && file.length() <= MAX_TRACKED_TEXT_BYTES
-    }
-
     private suspend fun applySnapshotToWorkingTree(projectId: String, targetFiles: Map<String, String>) {
         val currentFiles = fileRepo.listAllRelativeFiles(projectId)
-            .filter { isTextTrackedFile(projectId, it) }
         for (existing in currentFiles) {
             if (existing !in targetFiles) fileRepo.deleteFileOrFolder(projectId, existing)
         }
@@ -1112,8 +1154,8 @@ class GitEngine(
     }
 
     companion object {
-        private const val MAX_TRACKED_TEXT_BYTES = 512_000L
-        private const val MAX_PUSH_BINARY_BYTES = 25_000_000L
+        private const val REST_INLINE_TEXT_WIRE_BYTES = 1_000_000L
+        private const val MAX_GITHUB_BLOB_BYTES = 100_000_000L
 
         /**
          * Extracts all files (source + binary, no file-count limit) from a GitHub zipball archive

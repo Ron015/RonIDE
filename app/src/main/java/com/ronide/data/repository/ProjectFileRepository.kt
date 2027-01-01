@@ -20,7 +20,9 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.nio.charset.Charset
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -86,6 +88,9 @@ class ProjectFileRepository(private val context: Context) {
         private const val MAX_TREE_NODES = 5000
         private const val MAX_TREE_DEPTH = 12
         private const val MAX_COUNT_FILES = 10000
+        private const val MAX_ZIP_ENTRIES = 25_000
+        private const val MAX_IMPORT_ZIP_BYTES = 500L * 1024L * 1024L
+        private const val MAX_EXTRACTED_BYTES = 500L * 1024L * 1024L
     }
 
     private fun readLinkedProjects(): MutableMap<String, String> {
@@ -641,34 +646,168 @@ class ProjectFileRepository(private val context: Context) {
         val zipFile = resolveProjectFile(projectId, zipRelativePath) ?: return@withContext 0
         if (!zipFile.exists() || !zipFile.isFile) return@withContext 0
         val targetDir = resolveTargetDirectory(projectId, targetFolderPath) ?: return@withContext 0
-        if (!targetDir.exists()) targetDir.mkdirs()
-        val canonicalTarget = targetDir.canonicalPath
-        var extractedCount = 0
-
         runCatching {
-            ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zis ->
-                var entry: ZipEntry? = zis.nextEntry
-                while (entry != null) {
-                    val cleanName = sanitizeRelativePath(entry.name)
-                    if (cleanName.isNotEmpty() && !cleanName.startsWith("__MACOSX")) {
-                        val outFile = File(targetDir, cleanName)
+            extractZipFileSafely(
+                zipFile = zipFile,
+                targetDir = targetDir,
+                stripSingleWrapper = false
+            )
+        }.getOrDefault(0)
+    }
+
+    private fun extractZipFileSafely(
+        zipFile: File,
+        targetDir: File,
+        stripSingleWrapper: Boolean
+    ): Int {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val canonicalRoot = targetDir.canonicalPath
+        val canonicalRootWithSep = if (canonicalRoot.endsWith(File.separator)) canonicalRoot else "$canonicalRoot${File.separator}"
+
+        // Prefer ZipFile (reads Central Directory properly); retry with ISO-8859-1 if entry names aren't valid UTF-8
+        val zipCharsets = listOf(Charsets.UTF_8, Charsets.ISO_8859_1)
+        for (cs in zipCharsets) {
+            val attempt = runCatching {
+                extractWithZipFile(zipFile, targetDir, canonicalRootWithSep, stripSingleWrapper, cs)
+            }
+            if (attempt.isSuccess) return attempt.getOrThrow()
+            val err = attempt.exceptionOrNull()
+            if (err !is IllegalArgumentException && cs == Charsets.UTF_8) {
+                break
+            }
+        }
+
+        // Fallback to streaming ZipInputStream for unusual/header-only ZIP files
+        for (cs in zipCharsets) {
+            val attempt = runCatching {
+                extractWithZipStream(zipFile, targetDir, canonicalRootWithSep, cs)
+            }
+            if (attempt.isSuccess) return attempt.getOrThrow()
+        }
+        return 0
+    }
+
+    private fun cleanZipEntryPath(rawName: String): String {
+        val normalized = rawName.replace('\\', '/')
+            .filter { it.code >= 32 && it != '\u007F' }
+        return normalized
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/")
+    }
+
+    private fun extractWithZipFile(
+        zipFile: File,
+        targetDir: File,
+        canonicalRootWithSep: String,
+        stripSingleWrapper: Boolean,
+        charset: Charset
+    ): Int {
+        ZipFile(zipFile, charset).use { zip ->
+            val rawEntries = mutableListOf<Pair<ZipEntry, String>>()
+            val iter = zip.entries()
+            while (iter.hasMoreElements() && rawEntries.size < MAX_ZIP_ENTRIES) {
+                val entry = iter.nextElement()
+                val cleaned = cleanZipEntryPath(entry.name)
+                if (cleaned.isEmpty() || cleaned == "__MACOSX" || cleaned.startsWith("__MACOSX/")) continue
+                rawEntries.add(entry to cleaned)
+            }
+            if (rawEntries.isEmpty()) return 0
+
+            val fileEntries = rawEntries.filter { !it.first.isDirectory }
+            val stripPrefix = if (stripSingleWrapper && fileEntries.isNotEmpty()) {
+                val topSegments = fileEntries.map { it.second.substringBefore('/', "") }.toSet()
+                if (topSegments.size == 1 && topSegments.first().isNotEmpty() &&
+                    fileEntries.all { it.second.contains('/') }
+                ) {
+                    topSegments.first() + "/"
+                } else ""
+            } else ""
+
+            val buf = ByteArray(16 * 1024)
+            var extracted = 0
+            var totalBytes = 0L
+            for ((entry, cleaned) in rawEntries) {
+                if (totalBytes >= MAX_EXTRACTED_BYTES || extracted >= MAX_ZIP_ENTRIES) break
+                val rel = if (stripPrefix.isNotEmpty() && cleaned.startsWith(stripPrefix)) {
+                    cleaned.removePrefix(stripPrefix)
+                } else cleaned
+                if (rel.isEmpty() || rel == "__MACOSX" || rel.startsWith("__MACOSX/")) continue
+
+                runCatching {
+                    val outFile = File(targetDir, rel)
+                    val outCanonical = outFile.canonicalPath
+                    if (!outCanonical.startsWith(canonicalRootWithSep)) return@runCatching
+                    if (entry.isDirectory) {
+                        if (!outFile.isFile) outFile.mkdirs()
+                    } else {
+                        if (outFile.isDirectory) return@runCatching
+                        val parent = outFile.parentFile
+                        if (parent != null) {
+                            if (parent.isFile) return@runCatching
+                            if (!parent.exists() && !parent.mkdirs()) return@runCatching
+                        }
+                        zip.getInputStream(entry).use { input ->
+                            BufferedOutputStream(outFile.outputStream(), 16 * 1024).use { output ->
+                                while (totalBytes < MAX_EXTRACTED_BYTES) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    output.write(buf, 0, read)
+                                    totalBytes += read
+                                }
+                            }
+                        }
+                        extracted++
+                    }
+                }
+            }
+            return extracted
+        }
+    }
+
+    private fun extractWithZipStream(
+        zipFile: File,
+        targetDir: File,
+        canonicalRootWithSep: String,
+        charset: Charset
+    ): Int {
+        val buf = ByteArray(16 * 1024)
+        var extracted = 0
+        var entriesSeen = 0
+        var totalBytes = 0L
+        ZipInputStream(BufferedInputStream(zipFile.inputStream(), 16 * 1024), charset).use { zis ->
+            while (entriesSeen < MAX_ZIP_ENTRIES && totalBytes < MAX_EXTRACTED_BYTES) {
+                val entry = zis.nextEntry ?: break
+                entriesSeen++
+                val cleaned = cleanZipEntryPath(entry.name)
+                if (cleaned.isNotEmpty() && cleaned != "__MACOSX" && !cleaned.startsWith("__MACOSX/")) {
+                    runCatching {
+                        val outFile = File(targetDir, cleaned)
                         val outCanonical = outFile.canonicalPath
-                        if (outCanonical == canonicalTarget || outCanonical.startsWith("$canonicalTarget${File.separator}")) {
+                        if (outCanonical.startsWith(canonicalRootWithSep)) {
                             if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                outFile.outputStream().use { out -> zis.copyTo(out) }
-                                extractedCount++
+                                if (!outFile.isFile) outFile.mkdirs()
+                            } else if (!outFile.isDirectory) {
+                                val parent = outFile.parentFile
+                                if (parent != null && !parent.isFile && (parent.exists() || parent.mkdirs())) {
+                                    BufferedOutputStream(outFile.outputStream(), 16 * 1024).use { output ->
+                                        while (totalBytes < MAX_EXTRACTED_BYTES) {
+                                            val read = zis.read(buf)
+                                            if (read <= 0) break
+                                            output.write(buf, 0, read)
+                                            totalBytes += read
+                                        }
+                                    }
+                                    extracted++
+                                }
                             }
                         }
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
+                runCatching { zis.closeEntry() }
             }
         }
-        extractedCount
+        return extracted
     }
 
     suspend fun listAllFolderPaths(projectId: String): List<String> = withContext(Dispatchers.IO) {
@@ -1027,43 +1166,73 @@ class ProjectFileRepository(private val context: Context) {
         relPath
     }
 
-    suspend fun importProjectZip(uri: Uri): ProjectInfo? = withContext(Dispatchers.IO) {
-        val zipName = resolveUriFileName(uri)?.removeSuffix(".zip") ?: "Imported ZIP"
-        val folderId = generateUniqueFolderId(zipName)
-        val projectDir = File(projectsRoot, folderId).apply { mkdirs() }
-        val canonicalRoot = projectDir.canonicalPath
+    suspend fun importProjectZip(uri: Uri): Result<ProjectInfo> = withContext(Dispatchers.IO) {
+        var tempZip: File? = null
+        var projectDir: File? = null
+        try {
+            val rawName = resolveUriFileName(uri).orEmpty()
+            val zipName = rawName.replace(Regex("\\.zip$", RegexOption.IGNORE_CASE), "").trim().ifBlank { "Imported ZIP" }
 
-        var extractedCount = 0
-        context.contentResolver.openInputStream(uri)?.use { rawIn ->
-            ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
-                var entry: ZipEntry? = zis.nextEntry
-                while (entry != null) {
-                    val entryName = sanitizeRelativePath(entry.name)
-                    if (entryName.isNotEmpty() && !entryName.startsWith("__MACOSX")) {
-                        val outFile = File(projectDir, entryName)
-                        if (outFile.canonicalPath.startsWith(canonicalRoot)) {
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                outFile.outputStream().use { out -> zis.copyTo(out) }
-                                extractedCount++
-                            }
+            // Stage URI stream into cacheDir so ZipFile can read the Central Directory reliably
+            val staged = File.createTempFile("ronide_import_", ".zip", context.cacheDir)
+            tempZip = staged
+            val rawStream = context.contentResolver.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Could not open selected ZIP file"))
+            var copiedBytes = 0L
+            val buf = ByteArray(16 * 1024)
+            rawStream.use { input ->
+                BufferedOutputStream(staged.outputStream(), 16 * 1024).use { output ->
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        copiedBytes += read
+                        if (copiedBytes > MAX_IMPORT_ZIP_BYTES) {
+                            return@withContext Result.failure(
+                                IllegalStateException("ZIP archive is too large (max ${MAX_IMPORT_ZIP_BYTES / (1024 * 1024)} MB)")
+                            )
                         }
+                        output.write(buf, 0, read)
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
             }
-        }
+            if (copiedBytes == 0L) {
+                return@withContext Result.failure(IllegalStateException("Selected ZIP file is empty"))
+            }
 
-        if (extractedCount == 0) {
-            projectDir.deleteRecursively()
-            return@withContext null
-        }
+            // Pick a writable destination directory, falling back to internal storage if needed
+            val primaryRoot = projectsRoot
+            val primaryId = generateUniqueFolderId(zipName, primaryRoot)
+            val primaryDir = File(primaryRoot, primaryId)
+            val targetDir = if (runCatching { (primaryDir.exists() || primaryDir.mkdirs()) && primaryDir.isDirectory && primaryDir.canWrite() }.getOrDefault(false)) {
+                primaryDir
+            } else {
+                val fallbackRoot = legacyProjectsRoot.apply { if (!exists()) mkdirs() }
+                val fallbackId = generateUniqueFolderId(zipName, fallbackRoot)
+                File(fallbackRoot, fallbackId).apply { mkdirs() }
+            }
+            projectDir = targetDir
 
-        writeProjectMeta(projectDir, zipName, "ZIP")
-        buildProjectInfo(projectDir)
+            val extractedCount = extractZipFileSafely(
+                zipFile = staged,
+                targetDir = targetDir,
+                stripSingleWrapper = true
+            )
+            if (extractedCount == 0) {
+                targetDir.deleteRecursively()
+                return@withContext Result.failure(IllegalStateException("No valid files found in ZIP archive (file may be corrupted or encrypted)"))
+            }
+
+            writeProjectMeta(targetDir, zipName, "ZIP")
+            Result.success(buildProjectInfo(targetDir))
+        } catch (t: Throwable) {
+            projectDir?.let { runCatching { it.deleteRecursively() } }
+            Result.failure(
+                if (t is OutOfMemoryError) IllegalStateException("ZIP archive ran out of memory while extracting")
+                else IllegalStateException(t.message?.takeIf { it.isNotBlank() } ?: "Failed to import ZIP archive", t)
+            )
+        } finally {
+            tempZip?.let { runCatching { it.delete() } }
+        }
     }
 
     suspend fun exportProjectZip(projectId: String, destinationUri: Uri): Boolean = withContext(Dispatchers.IO) {
@@ -1224,11 +1393,11 @@ class ProjectFileRepository(private val context: Context) {
         runCatching { File(dir, META_FILE).writeText(json.toString()) }
     }
 
-    private fun generateUniqueFolderId(name: String): String {
+    private fun generateUniqueFolderId(name: String, root: File = projectsRoot): String {
         val slug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "project" }
         var candidate = slug
         var idx = 1
-        while (File(projectsRoot, candidate).exists()) {
+        while (File(root, candidate).exists()) {
             candidate = "$slug-$idx"
             idx++
         }

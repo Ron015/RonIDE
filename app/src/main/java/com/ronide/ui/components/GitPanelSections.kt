@@ -229,11 +229,11 @@ internal fun GitChangesSection(
                                 )
                             }
                         }
-                        IconButton(onClick = { onOpenDiff(change) }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Rounded.Difference, contentDescription = "View diff", tint = palette.accent, modifier = Modifier.size(16.dp))
+                        IconButton(onClick = { onOpenDiff(change) }) {
+                            Icon(Icons.Rounded.Difference, contentDescription = "View diff", tint = palette.accent, modifier = Modifier.size(18.dp))
                         }
-                        IconButton(onClick = { onDiscardChange(change) }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Discard change", tint = palette.diffRemoveText, modifier = Modifier.size(16.dp))
+                        IconButton(onClick = { onDiscardChange(change) }) {
+                            Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Discard change", tint = palette.diffRemoveText, modifier = Modifier.size(18.dp))
                         }
                     }
                 }

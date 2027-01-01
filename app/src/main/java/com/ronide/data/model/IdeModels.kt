@@ -590,7 +590,8 @@ data class GitRepoState(
     val isSyncing: Boolean = false,
     val syncProgress: Float? = null,
     val syncStatusText: String = "",
-    val lastSyncMessage: String? = null
+    val lastSyncMessage: String? = null,
+    val gitCliBrokenReason: String? = null
 )
 
 @Immutable
